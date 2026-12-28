@@ -34,7 +34,8 @@ export interface Transport {
 
 /** The default transport: no redirects, short timeouts and a small size limit. */
 export class HttpTransport implements Transport {
-    any client;
+    /* Not an `http.newClient`: Geblang closes one made during a request when that request ends, and providers are often set up on first use. */
+    dict<string, any> settings;
 
     func HttpTransport(dict<string, any> opts = {}) {
         support.checkOptions("HttpTransport", opts, [
@@ -42,7 +43,7 @@ export class HttpTransport implements Transport {
             "maxResponseBytes",
             "blockPrivateNetworks",
         ]);
-        this.client = http.newClient({
+        this.settings = {
             "timeoutMs": support.intOption("HttpTransport", opts, "timeoutMs", 10000, 1),
             "maxResponseBytes": support.intOption(
                 "HttpTransport",
@@ -58,17 +59,17 @@ export class HttpTransport implements Transport {
                 false
             ),
             "followRedirects": false,
-        });
+        };
     }
 
     func send(string method, string address, dict<string, string> headers, string body): HttpReply {
         try {
-            let reply = this.client.request({
-                "method": method,
-                "url": address,
-                "headers": headers,
-                "body": body,
-            });
+            let request = this.settings.copy();
+            request["method"] = method;
+            request["url"] = address;
+            request["headers"] = headers;
+            request["body"] = body;
+            let reply = http.requestWithOptions(request);
             return HttpReply(reply.status(), reply.text());
         } catch (IOError e) {
             throw errors.AuthError("network_error", "could not reach the provider");

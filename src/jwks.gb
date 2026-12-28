@@ -1,9 +1,11 @@
 module gebauth.jwks;
 import async.sync as sync;
+import freeze;
 import gebauth.errors as errors;
 import gebauth.jwt as jwt;
 import gebauth.support as support;
 import gebauth.transport as transport;
+import store;
 
 /* How many lifetimes old keys may be used for while the provider is down. */
 const int STALE_FACTOR = 24;
@@ -24,10 +26,8 @@ export class KeySet {
     callable clock;
     int ttlSeconds;
     int cooldownSeconds;
-    ?dict<string, any> _keys;
-    int _fetchedAt;
-    int _triedAt;
-    sync.Mutex _lock;
+    /* Holds "cached" and "triedAt". Unlike fields, a store is shared by servers that give each request its own copy of everything else. */
+    store.Store _shared;
     sync.Mutex _fetching;
 
     func KeySet(string address, dict<string, any> opts = {}) {
@@ -42,22 +42,17 @@ export class KeySet {
         this.clock = support.clockOption("KeySet", opts);
         this.ttlSeconds = support.intOption("KeySet", opts, "ttlSeconds", 3600, 1);
         this.cooldownSeconds = support.intOption("KeySet", opts, "cooldownSeconds", 30, 1);
-        this._keys = null;
-        this._fetchedAt = 0;
-        this._triedAt = 0;
-        this._lock = sync.Mutex();
+        this._shared = store.Store();
         this._fetching = sync.Mutex();
     }
 
     /* Whether this caller may contact the provider now. One caller per cooldown may. */
     func _claim(int now): bool {
-        this._lock.lock();
-        defer this._lock.unlock();
-        if (this._triedAt > 0 && now - this._triedAt < this.cooldownSeconds) {
+        let last = this._shared.get("triedAt");
+        if (last != null && now - (last as int) < this.cooldownSeconds) {
             return false;
         }
-        this._triedAt = now;
-        return true;
+        return this._shared.compareAndSet("triedAt", last, now);
     }
 
     /* Called with only `_fetching` held, so tokens signed with a cached key never wait for the network. */
@@ -68,17 +63,14 @@ export class KeySet {
         if (!(keys instanceof list) || (keys as list<any>).isEmpty()) {
             throw unavailable();
         }
-        this._lock.lock();
-        defer this._lock.unlock();
-        this._keys = document;
-        this._fetchedAt = now;
+        /* Deeply frozen, so that reading it copies nothing. */
+        this._shared.set("cached", freeze.deep({"document": document, "fetchedAt": now}));
     }
 
     /* The cached keys if they are younger than `limit` seconds. */
     func _cached(int now, int limit): ?dict<string, any> {
-        this._lock.lock();
-        defer this._lock.unlock();
-        return this._keys != null && now - this._fetchedAt < limit ? this._keys : null;
+        let found = this._shared.get("cached");
+        return found != null && now - (found["fetchedAt"] as int) < limit ? found["document"] as dict<string, any> : null;
     }
 
     func _document(int now): dict<string, any> {

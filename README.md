@@ -115,5 +115,6 @@ Every refusal throws `gebauth.errors.AuthError` with a stable `code`, such as `s
 
 ## Development
 
-`make` checks the code and runs the tests on both Geblang backends. The WebAuthn fixtures in
+`make` checks the code and runs the tests on both Geblang backends. `make interop` starts Keycloak in
+Docker and runs every flow against it. The WebAuthn fixtures in
 `tests/fixtures` are the W3C's official test vectors.

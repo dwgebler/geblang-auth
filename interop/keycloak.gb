@@ -1,0 +1,549 @@
+/*
+ * Runs geblang-auth against a real Keycloak: `make interop`.
+ * Usage: GEBLANG_PATH=src geblang interop/keycloak.gb [http://localhost:18080 [this-host]]
+ *
+ * Creates a realm, signs in through Keycloak's own pages, and deletes the
+ * realm again. The admin login is Keycloak's development default.
+ */
+
+import crypt;
+import datetime;
+import gebauth.bearer as bearer;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import http;
+import io;
+import json;
+import sys;
+import url;
+
+const string REDIRECT = "http://localhost:18099/callback";
+const string PASSWORD = "correct horse battery";
+const int LISTEN_PORT = 18098;
+
+string site = sys.args().isEmpty() ? "http://localhost:18080" : sys.args()[0] as string;
+/* Where Keycloak, in its container, reaches this script. */
+string host = sys.args().length() > 1 ? sys.args()[1] as string : "host.docker.internal";
+string realm = "gebauth-interop";
+string issuer = "${site}/realms/${realm}";
+let web = http.newClient({"followRedirects": false, "timeoutMs": 20000});
+int passed = 0;
+int failed = 0;
+
+func check(bool ok, string what): void {
+    if (!ok) {
+        throw RuntimeError("expected: ${what}");
+    }
+}
+
+func step(string name, callable run): void {
+    try {
+        run();
+        passed += 1;
+        io.println("ok    ${name}");
+    } catch (errors.ProviderError e) {
+        failed += 1;
+        io.println("FAIL  ${name}: Keycloak answered ${e.providerCode}: ${e.description}");
+    } catch (Error e) {
+        failed += 1;
+        io.println("FAIL  ${name}: ${e.message}");
+    }
+}
+
+func refused(string code, callable run): void {
+    try {
+        run();
+    } catch (errors.AuthError e) {
+        check(e.code == code, "refusal ${code}, got ${e.code}: ${e.message}");
+        return;
+    }
+    throw RuntimeError("expected refusal ${code}, but it was accepted");
+}
+
+/* ----- Keycloak's admin API ----- */
+
+func form(dict<string, any> fields): string {
+    list<string> out = [];
+    for (name, value in fields) {
+        out.push(url.encode(name) + "=" + url.encode("${value}"));
+    }
+    return out.join("&");
+}
+
+func admin(string method, string path, any body = null): any {
+    let login = web.request({
+        "method": "POST",
+        "url": "${site}/realms/master/protocol/openid-connect/token",
+        "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+        "body": form({
+            "grant_type": "password",
+            "client_id": "admin-cli",
+            "username": "admin",
+            "password": "admin",
+        }),
+    });
+    let reply = web.request({
+        "method": method,
+        "url": "${site}/admin/realms${path}",
+        "headers": {
+            "Authorization": "Bearer ${login.json()["access_token"]}",
+            "Content-Type": "application/json",
+        },
+        "body": body == null ? "" : json.stringify(body),
+    });
+    if (reply.status() >= 400) {
+        throw RuntimeError("admin ${method} ${path}: ${reply.status()} ${reply.text()}");
+    }
+    return reply.text().isEmpty() ? null : reply.json();
+}
+
+func addClient(string id, dict<string, any> settings = {}, dict<string, any> attributes = {}): void {
+    dict<string, any> base = {
+        "clientId": id,
+        "secret": "secret-" + id,
+        "redirectUris": [REDIRECT],
+        "standardFlowEnabled": true,
+        "directAccessGrantsEnabled": false,
+        "attributes": attributes,
+    };
+    for (name, value in settings) {
+        base[name] = value;
+    }
+    admin("POST", "/${realm}/clients", base);
+}
+
+func addKey(string name, string provider, dict<string, any> config): void {
+    dict<string, any> values = {"priority": ["100"], "enabled": ["true"], "active": ["true"]};
+    for (key, value in config) {
+        values[key] = ["${value}"];
+    }
+    admin("POST", "/${realm}/components", {
+        "name": name,
+        "providerId": provider,
+        "providerType": "org.keycloak.keys.KeyProvider",
+        "config": values,
+    });
+}
+
+/* ----- a browser, as far as Keycloak's forms need one ----- */
+
+func attribute(string tag, string name): ?string {
+    int at = tag.indexOf(" ${name}=\"");
+    if (at < 0) {
+        return null;
+    }
+    string rest = tag.substring(at + name.length() + 3);
+    return rest.substring(0, rest.indexOf("\"")).replace("&amp;", "&");
+}
+
+class Browser {
+    dict<string, string> cookies = {};
+    string page = "";
+
+    /* Follows redirects inside Keycloak. Returns the address it leaves for, or "" when it shows a page. */
+    func go(string method, string address, string body = ""): string {
+        string next = address;
+        string verb = method;
+        string data = body;
+        for (hop in 1..10) {
+            list<string> pairs = [];
+            for (name, value in this.cookies) {
+                pairs.push("${name}=${value}");
+            }
+            dict<string, string> headers = {"Cookie": pairs.join("; "), "Accept": "text/html"};
+            if (verb == "POST") {
+                headers["Content-Type"] = "application/x-www-form-urlencoded";
+            }
+            let reply = web.request({"method": verb, "url": next, "headers": headers, "body": data});
+            for (raw in reply.headerValues("Set-Cookie")) {
+                string pair = raw.split(";")[0] as string;
+                int eq = pair.indexOf("=");
+                if (raw.contains("Max-Age=0")) {
+                    this.cookies.remove(pair.substring(0, eq));
+                } else {
+                    this.cookies[pair.substring(0, eq)] = pair.substring(eq + 1);
+                }
+            }
+            this.page = reply.text();
+            if (!reply.isRedirect()) {
+                return "";
+            }
+            next = reply.header("Location") as string;
+            if (!next.startsWith(site)) {
+                return next;
+            }
+            verb = "GET";
+            data = "";
+        }
+        throw RuntimeError("too many redirects");
+    }
+
+    func submit(dict<string, any> fields): string {
+        int at = this.page.indexOf("action=\"");
+        check(at >= 0, "a form on Keycloak's page");
+        string rest = this.page.substring(at + 8);
+        string target = rest.substring(0, rest.indexOf("\"")).replace("&amp;", "&");
+        dict<string, any> all = fields.copy();
+        for (field in rest.substring(0, rest.indexOf("</form>")).split("<input").slice(1, 100)) {
+            ?string name = attribute(field, "name");
+            if (attribute(field, "type") == "hidden" && name != null) {
+                all[name as string] = attribute(field, "value") ?? "";
+            }
+        }
+        return this.go("POST", target.startsWith("/") ? site + target : target, form(all));
+    }
+
+    func signIn(string address): string {
+        string end = this.go("GET", address);
+        return end.isEmpty() ? this.submit({"username": "ada", "password": PASSWORD}) : end;
+    }
+}
+
+func query(string address): dict<string, any> {
+    dict<string, any> out = {};
+    int at = address.indexOf("?");
+    for (pair in at < 0 ? [] : address.substring(at + 1).split("&")) {
+        list<string> parts = (pair as string).split("=");
+        out[url.decode(parts[0])] = url.decode(parts.slice(1, parts.length()).join("="));
+    }
+    return out;
+}
+
+func connect(string id, dict<string, any> opts = {}): oidc.Client {
+    dict<string, any> all = {
+        "clientId": id,
+        "clientSecret": "secret-" + id,
+        "redirectUri": REDIRECT,
+    };
+    for (name, value in opts) {
+        all[name] = value;
+    }
+    return oidc.discover(issuer, all);
+}
+
+func login(oidc.Client client, ?Browser browser = null, dict<string, any> opts = {}): oidc.Login {
+    let start = client.begin(opts);
+    /* Through JSON, as a session would store it. */
+    let flow = oauth2.Flow(json.parse(json.stringify(start.flow.toDict())) as dict<string, any>);
+    return client.finish(flow, query((browser ?? Browser()).signIn(start.url)));
+}
+
+/* ----- set up ----- */
+
+list<string> received = [];
+let server = http.listen("0.0.0.0:${LISTEN_PORT}", func(dict<string, any> request): any {
+    received.push(request["body"] as string);
+    return {"status": 200, "body": ""};
+}, {"shareHandler": true});
+
+string signingKey = crypt.generateEcKey();
+let before = admin("GET", "") as list<any>;
+if (!before.filter(func(any r): bool { return r["realm"] == realm; }).isEmpty()) {
+    admin("DELETE", "/${realm}");
+}
+admin("POST", "", {"realm": realm, "enabled": true, "sslRequired": "none"});
+admin("POST", "/${realm}/users", {
+    "username": "ada",
+    "email": "ada@example.test",
+    "emailVerified": true,
+    "firstName": "Ada",
+    "lastName": "Lovelace",
+    "enabled": true,
+    "credentials": [{"type": "password", "value": PASSWORD, "temporary": false}],
+});
+addClient(
+    "web",
+    {
+        "serviceAccountsEnabled": true,
+        "protocolMappers": [
+            {
+                "name": "api",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-audience-mapper",
+                "config": {
+                    "included.client.audience": "api",
+                    "access.token.claim": "true",
+                    "introspection.token.claim": "true",
+                },
+            },
+        ],
+    },
+    {
+        "pkce.code.challenge.method": "S256",
+        "oauth2.device.authorization.grant.enabled": "true",
+        "post.logout.redirect.uris": "http://localhost:18099/bye",
+        "backchannel.logout.url": "http://${host}:${LISTEN_PORT}/logout",
+        "backchannel.logout.session.required": "true",
+    }
+);
+/* An API: Keycloak answers introspection only for clients in the token's audience. */
+addClient("api", {"standardFlowEnabled": false});
+/* Without the PKCE rule above, which Keycloak would apply to device sign-in as well. */
+addClient("device", {}, {"oauth2.device.authorization.grant.enabled": "true"});
+addClient("public", {"publicClient": true}, {"pkce.code.challenge.method": "S256"});
+addClient("pushed", {}, {"require.pushed.authorization.requests": "true"});
+addClient("signed", {"clientAuthenticatorType": "client-jwt"}, {
+    "use.jwks.string": "true",
+    "jwks.string": json.stringify({
+        "keys": [crypt.jwk(crypt.publicKey(signingKey), {"kid": "client-key"})],
+    }),
+    "token.endpoint.auth.signing.alg": "ES256",
+});
+let algorithms = {
+    "RS384": ["rsa-generated", {"algorithm": "RS384"}],
+    "RS512": ["rsa-generated", {"algorithm": "RS512"}],
+    "PS256": ["rsa-generated", {"algorithm": "PS256"}],
+    "PS384": ["rsa-generated", {"algorithm": "PS384"}],
+    "PS512": ["rsa-generated", {"algorithm": "PS512"}],
+    "ES256": ["ecdsa-generated", {"ecdsaEllipticCurveKey": "P-256"}],
+    "ES384": ["ecdsa-generated", {"ecdsaEllipticCurveKey": "P-384"}],
+    "ES512": ["ecdsa-generated", {"ecdsaEllipticCurveKey": "P-521"}],
+    "EdDSA": ["eddsa-generated", {"eddsaEllipticCurveKey": "Ed25519"}],
+};
+for (alg, spec in algorithms) {
+    addKey("key-" + alg, spec[0] as string, spec[1] as dict<string, any>);
+    addClient("alg-" + alg, {}, {
+        "id.token.signed.response.alg": alg,
+        "access.token.signed.response.alg": alg,
+    });
+}
+addClient("hs256", {}, {"id.token.signed.response.alg": "HS256"});
+
+/* ----- the checks ----- */
+
+step("discovery and sign-in", func(): void {
+    let client = connect("web");
+    check(client.oauth.requireIssuer, "Keycloak to promise iss in callbacks");
+    let done = login(client);
+    check(done.issuer == issuer && !done.subject.isEmpty(), "issuer and subject");
+    check(done.verifiedEmail() == "ada@example.test", "the verified email address");
+    check(done.claims.contains("at_hash"), "at_hash in the ID token");
+    check(
+        client.userinfo(done.tokens.accessToken, done.subject)["given_name"] == "Ada",
+        "the profile"
+    );
+    refused(
+        "subject_mismatch",
+        func(): any { return client.userinfo(done.tokens.accessToken, "someone"); }
+    );
+});
+
+step("a code works once, and only with its own flow", func(): void {
+    let client = connect("web");
+    let browser = Browser();
+    let start = client.begin();
+    let answer = query(browser.signIn(start.url));
+    refused("state_mismatch", func(): any { return client.finish(client.begin().flow, answer); });
+    let other = answer.copy();
+    other["iss"] = "https://evil.example";
+    refused("issuer_mismatch", func(): any { return client.finish(start.flow, other); });
+    client.finish(start.flow, answer);
+    refused("provider_error", func(): any { return client.finish(start.flow, answer); });
+});
+
+step("Keycloak enforces our PKCE verifier", func(): void {
+    let client = connect("web");
+    let start = client.begin();
+    let answer = query(Browser().signIn(start.url));
+    let data = start.flow.toDict();
+    data["codeVerifier"] = client.begin().flow.codeVerifier;
+    refused("provider_error", func(): any { return client.finish(oauth2.Flow(data), answer); });
+});
+
+step("client secret sent by post", func(): void {
+    login(connect("web", {"authMethod": "post"}));
+});
+step("public client", func(): void {
+    login(connect("public", {"clientSecret": null}));
+});
+step("client authentication with a signed assertion", func(): void {
+    login(
+        connect("signed", {
+            "clientSecret": null,
+            "privateKey": signingKey,
+            "keyId": "client-key",
+            "signingAlg": "ES256",
+        })
+    );
+});
+
+step("pushed authorization requests", func(): void {
+    string address = "${issuer}/protocol/openid-connect/ext/par/request";
+    let client = connect("pushed", {"pushedAuthorizationEndpoint": address});
+    check(client.begin().url.contains("request_uri="), "a request_uri");
+    login(client);
+});
+
+for (alg in algorithms.keys()) {
+    step("ID and access tokens signed with ${alg}", func(): void {
+        let done = login(connect("alg-" + alg));
+        for (token in [done.tokens.idToken as string, done.tokens.accessToken]) {
+            check(
+                crypt.jwtDecode(token)["header"]["alg"] == alg,
+                "${alg}, got ${crypt.jwtDecode(token)["header"]["alg"]}"
+            );
+        }
+    });
+}
+
+step("HS256 with a key we cannot have is refused", func(): void {
+    refused("algorithm_not_allowed", func(): any { return login(connect("hs256")); });
+    /* Keycloak signs HS256 with a key of its own, not with the client secret as OpenID Connect says. */
+    refused("bad_signature", func(): any { return login(connect("hs256", {"allowHs256": true})); });
+});
+
+step("refused sign-ins and silent sign-in", func(): void {
+    let client = connect("web");
+    let browser = Browser();
+    let silent = client.begin({"params": {"prompt": "none"}});
+    let answer = query(browser.go("GET", silent.url));
+    try {
+        client.finish(silent.flow, answer);
+        throw RuntimeError("expected login_required");
+    } catch (errors.ProviderError e) {
+        check(e.providerCode == "login_required", "login_required, got ${e.providerCode}");
+    }
+    login(client, browser);
+    let again = client.begin({"params": {"prompt": "none"}});
+    client.finish(again.flow, query(browser.go("GET", again.url)));
+});
+
+step("maxAge asks for the password again", func(): void {
+    let client = connect("web");
+    let browser = Browser();
+    login(client, browser);
+    datetime.sleep(2100);
+    let start = client.begin({"maxAge": 1});
+    check(browser.go("GET", start.url).isEmpty(), "a login page");
+    let done = client.finish(
+        start.flow,
+        query(browser.submit({"username": "ada", "password": PASSWORD}))
+    );
+    check(done.claims.contains("auth_time"), "auth_time");
+});
+
+step("refresh, introspection and revocation", func(): void {
+    let client = connect("web");
+    let done = login(client);
+    let fresh = client.oauth.refresh(done.tokens.refreshToken as string);
+    check(fresh.accessToken != done.tokens.accessToken, "a new access token");
+    let api = connect("api").oauth;
+    let verifier = bearer.IntrospectionVerifier(api, "api");
+    refused(
+        "invalid_token",
+        func(): any {
+            return bearer.IntrospectionVerifier(client.oauth, "").verify(fresh.accessToken);
+        }
+    );
+    check(verifier.verify(fresh.accessToken).subject == done.subject, "the same user");
+    refused("unsupported_token", func(): any {
+        return bearer.IntrospectionVerifier(client.oauth, "").verify(fresh.refreshToken as string);
+    });
+    client.oauth.revoke(fresh.refreshToken as string, "refresh_token");
+    refused(
+        "provider_error",
+        func(): any { return client.oauth.refresh(fresh.refreshToken as string); }
+    );
+    refused("invalid_token", func(): any { return verifier.verify(fresh.accessToken); });
+});
+
+step("API tokens from client credentials", func(): void {
+    let client = connect("web");
+    let tokens = client.oauth.clientCredentials(["profile"]);
+    let opts = {
+        "issuer": issuer,
+        "audience": "api",
+        "jwksUri": "${issuer}/protocol/openid-connect/certs",
+    };
+    /* Keycloak marks its access tokens "JWT" unless told otherwise. */
+    refused(
+        "unsupported_token",
+        func(): any { return bearer.JwtVerifier(opts).verify(tokens.accessToken); }
+    );
+    opts["requireType"] = false;
+    let access = bearer.JwtVerifier(opts).verify(tokens.accessToken);
+    check(access.clientId == "web" && access.hasScope("profile"), "client and scope");
+    let done = login(client);
+    refused(
+        "audience_mismatch",
+        func(): any { return bearer.JwtVerifier(opts).verify(done.tokens.idToken as string); }
+    );
+    opts["audience"] = "https://other.example";
+    refused(
+        "audience_mismatch",
+        func(): any { return bearer.JwtVerifier(opts).verify(tokens.accessToken); }
+    );
+});
+
+step("device sign-in", func(): void {
+    let client = connect("device");
+    let device = client.oauth.beginDevice(["openid"]);
+    check(client.oauth.pollDevice(device) == null, "to be told to wait");
+    let browser = Browser();
+    browser.signIn(device.verificationUriComplete as string);
+    browser.submit({"accept": "Yes"});
+    datetime.sleep(device.intervalSeconds * 1000 + 200);
+    ?oauth2.TokenSet tokens = client.oauth.pollDevice(device);
+    check(tokens != null, "tokens after approval");
+    client.verifyIdToken((tokens as oauth2.TokenSet).idToken as string);
+});
+
+step("new signing keys are picked up", func(): void {
+    dict<string, int> clock = {"now": datetime.nowUnix() as int};
+    let client = connect("web", {"clock": func(): int { return clock["now"]; }});
+    let first = login(client);
+    addKey("rotated", "rsa-generated", {"algorithm": "RS256", "priority": "500"});
+    /* A token with an unknown key id triggers a new fetch, at most every so often. */
+    clock["now"] += 40;
+    let second = login(client);
+    let kid = func(oidc.Login l): any { return crypt.jwtDecode(l.tokens.idToken as string)["header"]["kid"]; };
+    check(kid(first) != kid(second), "a different key");
+    client.verifyIdToken(first.tokens.idToken as string);
+});
+
+step("logout, with a back-channel notice", func(): void {
+    let client = connect("web");
+    let browser = Browser();
+    let done = login(client, browser);
+    string away = browser.go(
+        "GET",
+        client.logoutUrl({
+            "idToken": done.tokens.idToken,
+            "returnTo": "http://localhost:18099/bye",
+            "state": "s1",
+        })
+    );
+    check(
+        away.startsWith("http://localhost:18099/bye") && query(away)["state"] == "s1",
+        "a return to the app, got ${away}"
+    );
+    for (i in 1..30) {
+        if (!received.isEmpty()) {
+            break;
+        }
+        datetime.sleep(100);
+    }
+    check(!received.isEmpty(), "a back-channel request");
+    string token = query("?" + received[0])["logout_token"] as string;
+    let notice = client.verifyLogoutToken(token);
+    check(
+        notice.subject == done.subject && notice.sessionId == done.claims["sid"] && notice.issuer == issuer,
+        "the same user and session"
+    );
+    refused(
+        "invalid_claim",
+        func(): any { return client.verifyLogoutToken(done.tokens.idToken as string); }
+    );
+    refused(
+        "invalid_claim",
+        func(): any { return connect("web").verifyIdToken(token, {"nonce": "x"}); }
+    );
+});
+
+http.close(server);
+admin("DELETE", "/${realm}");
+io.println("${passed} passed, ${failed} failed");
+if (failed > 0) {
+    sys.exit(1);
+}
