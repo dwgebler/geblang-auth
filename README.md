@@ -64,7 +64,8 @@ Two complete sites, each in one file:
 | [Testing and the network](docs/07-testing.md) | `gebauth.transport` |
 | [Security checklist](docs/08-security.md) | |
 
-`geblang doc src` prints every class and function. `gebauth.support` is internal and can change at any time.
+`geblang doc src` prints every class and function. `gebauth.support` and `gebauth.jwt` are internal and not meant for
+apps. Our other packages use them, so they stay compatible throughout 1.x.
 
 ## What has been tested
 
