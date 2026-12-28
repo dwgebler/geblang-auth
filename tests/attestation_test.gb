@@ -108,6 +108,10 @@ func hex(string text): bytes {
 
 /* A packed attestation certificate for `key` that names an authenticator model. */
 func modelCertificate(string key, string aaguid): bytes {
+    return certificateWith(key, "060b2b0601040182e51c010104", der(0x04, [hex(aaguid)]));
+}
+
+func certificateWith(string key, string oid, bytes value): bytes {
     let name = func(string oid, string value): bytes {
         return der(0x31, [der(0x30, [hex(oid), der(0x0C, [bytes.fromString(value)])])]);
     };
@@ -118,10 +122,7 @@ func modelCertificate(string key, string aaguid): bytes {
         name("0603550403", "Test"),
     ]);
     bytes algorithm = hex("300a06082a8648ce3d040302");
-    bytes extension = der(0x30, [
-        hex("060b2b0601040182e51c010104"),
-        der(0x04, [der(0x04, [hex(aaguid)])]),
-    ]);
+    bytes extension = der(0x30, [hex(oid), der(0x04, [value])]);
     bytes body = der(0x30, [
         hex("a003020102"),
         hex("020101"),
@@ -340,6 +341,85 @@ class AttestationTest extends base.AuthTest {
     }
 
     @test
+    func u2fKeysCannotClaimAModel(): void {
+        list<string> asked = [];
+        let item = named("U2F");
+        let made = party({"attestationRoots": func(string aaguid): list<string> {
+            asked.push(aaguid);
+            return [];
+        }}).finishRegistration(
+            flow("registration", item["registration"]["challenge"]),
+            registration(item)
+        );
+        this.assertEquals(["00000000-0000-0000-0000-000000000000"], asked);
+        this.assertEquals(asked[0], made.aaguid);
+    }
+
+    @test
+    func oversizedAndOddCertificatesAreRefused(): void {
+        let rp = webauthn.RelyingParty({
+            "id": "example.com",
+            "name": "Example",
+            "origins": ["https://example.com"],
+            "attestation": "direct",
+        });
+        let send = func(string format, bytes certificate): any {
+            let start = rp.beginRegistration("u", "u");
+            return rp.finishRegistration(
+                start.flow,
+                device.Authenticator().create(start.options, format, {
+                    "alg": -7,
+                    "sig": hex("00"),
+                    "x5c": [certificate],
+                })
+            );
+        };
+        /* crypt.asn1Decode recurses without a limit, so deep nesting must never reach it. */
+        this.assertThrowsOf(
+            func(): any { return send("apple", hex("30".repeat(16385))); },
+            "AuthError",
+            "no usable certificates"
+        );
+        this.assertThrowsOf(
+            func(): any { return send("apple", hex("30".repeat(65500))); },
+            "AuthError",
+            "too large"
+        );
+
+        /* A correct signature over an authorization list that is not a list. */
+        for (lists in [["020101", "3000"], ["3003020101", "3000"]]) {
+            let start = rp.beginRegistration("u", "u");
+            let key = device.Authenticator();
+            bytes hash = hex(
+                crypt.sha256(
+                    key.clientData("webauthn.create", start.options["challenge"] as string)
+                )
+            );
+            bytes description = der(0x30, [
+                hex("020103"),
+                hex("0a0101"),
+                hex("020104"),
+                hex("0a0101"),
+                der(0x04, [hash]),
+                hex("0400"),
+                hex(lists[0]),
+                hex(lists[1]),
+            ]);
+            bytes certificate = certificateWith(key.key, "060a2b06010401d679020111", description);
+            let answer = key.create(start.options, "android-key", {
+                "alg": -7,
+                "sig": crypt.sign("ES256", key.key, bytes.concat(key.authData(true), hash)),
+                "x5c": [certificate],
+            });
+            this.assertThrowsOf(
+                func(): any { return rp.finishRegistration(start.flow, answer); },
+                "AuthError",
+                "malformed"
+            );
+        }
+    }
+
+    @test
     func malformedStatementsAreRefused(): void {
         let rp = webauthn.RelyingParty({
             "id": "example.com",
@@ -396,7 +476,7 @@ class AttestationTest extends base.AuthTest {
 
     @test
     func metadataSuppliesRootsForTrustedModels(): void {
-        let made = crypt.generateSelfSignedCert({"subject": {"commonName": "MDS"}});
+        let made = crypt.generateSelfSignedCert({"subject": {"commonName": "mds.fidoalliance.org"}});
         string cert = made["cert"] as string;
         string root = load()["rootCertificate"] as string;
         let sign = func(dict<string, any> body, string key): string {
@@ -430,6 +510,11 @@ class AttestationTest extends base.AuthTest {
         this.refuses(
             "invalid_metadata",
             func(): any { return metadata.Metadata(blob, [other], NOW); }
+        );
+        this.assertThrowsOf(
+            func(): any { return metadata.Metadata(blob, [cert], NOW, "someone.example"); },
+            "AuthError",
+            "signed by someone else"
         );
         this.refuses(
             "bad_signature",

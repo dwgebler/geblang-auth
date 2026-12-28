@@ -27,6 +27,9 @@ export class Attestation {
     }
 }
 
+/* Real certificates are under 4 KB. The limit also bounds nesting, which crypt.asn1Decode does not. */
+const int MAX_CERTIFICATE_BYTES = 16384;
+
 func bad(string why): errors.AuthError {
     return errors.AuthError("invalid_attestation", "the attestation was refused: ${why}");
 }
@@ -120,7 +123,7 @@ func chainOf(dict<any, any> statement): list<Certificate> {
     }
     list<Certificate> out = [];
     for (item in raw as list<any>) {
-        if (!(item instanceof bytes)) {
+        if (!(item instanceof bytes) || (item as bytes).length() > MAX_CERTIFICATE_BYTES) {
             throw bad("it has no usable certificates");
         }
         out.push(Certificate(item as bytes));
@@ -138,6 +141,17 @@ func certified(string format, list<Certificate> chain): Attestation {
 
 /** Checks a statement against the data it covers. */
 export func verify(string format, dict<any, any> statement, authdata.AuthenticatorData data, bytes clientHash, cose.PublicKey key): Attestation {
+    try {
+        return verifyFormat(format, statement, data, clientHash, key);
+    } catch (errors.AuthError e) {
+        throw e;
+    } catch (Error e) {
+        /* Hostile certificates can hold any type of value anywhere. */
+        throw bad("it is malformed");
+    }
+}
+
+func verifyFormat(string format, dict<any, any> statement, authdata.AuthenticatorData data, bytes clientHash, cose.PublicKey key): Attestation {
     bytes signed = bytes.concat(data.raw, clientHash);
     return match (format) {
         case "none" => verifyNone(statement);

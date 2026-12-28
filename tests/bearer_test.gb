@@ -101,6 +101,27 @@ class BearerTest extends base.AuthTest {
         this.refuses("audience_mismatch", func(): any { return v.verify("t"); });
         set({"active": true});
         this.refuses("audience_mismatch", func(): any { return v.verify("t"); });
+        for (change, code in {
+            "token_type refresh_token": "unsupported_token",
+            "typ Refresh": "unsupported_token",
+            "typ ID": "unsupported_token",
+            "exp 1": "invalid_claim",
+        }) {
+            let pair = change.split(" ");
+            set({"active": true, "aud": "https://api.example", pair[0]: pair[1]});
+            this.refuses(code, func(): any { return v.verify("t"); });
+        }
+        set({"active": true, "aud": "https://api.example", "nbf": idp.now + 60});
+        this.refuses("token_not_yet_valid", func(): any { return v.verify("t"); });
+        set({
+            "active": true,
+            "aud": "https://api.example",
+            "token_type": "Bearer",
+            "typ": "Bearer",
+            "nbf": idp.now,
+            "exp": idp.now + 1,
+        });
+        v.verify("t");
         set({"active": true, "aud": "https://api.example", "exp": idp.now});
         this.refuses("token_expired", func(): any { return v.verify("t"); });
     }

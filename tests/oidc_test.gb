@@ -1,6 +1,11 @@
+import async;
+import datetime;
+import time;
 import bytes;
 import crypt;
 import gebauth.oidc as oidc;
+import gebauth.transport as transport;
+import gebauth.jwks as jwks;
 import gebauth.tests.base as base;
 import gebauth.tests.mock as mock;
 
@@ -22,6 +27,23 @@ func login(mock.MockProvider idp, oidc.Client c, dict<string, any> opts = {}): o
     let start = c.begin(opts);
     idp.nonce = start.flow.nonce as string;
     return c.finish(start.flow, {"state": start.flow.state, "code": "abc"});
+}
+
+/* A transport that takes its time. */
+class Slow implements transport.Transport {
+    mock.MockProvider idp;
+    int delay = 0;
+
+    func Slow(mock.MockProvider idp) {
+        this.idp = idp;
+    }
+
+    func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        if (this.delay > 0) {
+            datetime.sleep(this.delay);
+        }
+        return this.idp.send(method, address, headers, body);
+    }
 }
 
 class OidcTest extends base.AuthTest {
@@ -84,6 +106,60 @@ class OidcTest extends base.AuthTest {
             "at_hash": bytes.toBase64Url(bytes.fromHex(crypt.sha256("at-1")).slice(0, 16)),
         };
         this.assertEquals("user-1", login(idp, c).subject);
+    }
+
+    @test
+    func anAccessTokenIsNotAnIdToken(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        let token = idp.sign(idp.idClaims(), {"typ": "at+jwt"});
+        this.refuses("unsupported_token", func(): any { return c.verifyIdToken(token); });
+    }
+
+    @test
+    func keyFetchesDoNotHoldUpOtherTokens(): void {
+        let idp = mock.MockProvider();
+        let slow = Slow(idp);
+        let keys = jwks.KeySet(idp.issuer + "/jwks", {"transport": slow, "clock": idp.clock()});
+        let checks = {"now": idp.now};
+        string good = idp.sign(idp.idClaims());
+        keys.verify(good, checks);
+        idp.now += 60;
+        slow.delay = 1500;
+        let unknown = async.run(func(): void {
+            try {
+                keys.verify(idp.sign(idp.idClaims(), {"kid": "nope"}), checks);
+            } catch (Error e) {
+                /* Refused, as it should be. */
+            }
+        });
+        datetime.sleep(200);
+        let start = time.monotonic();
+        keys.verify(good, checks);
+        this.assertTrue(time.monotonic() - start < 700);
+        async.await(unknown);
+    }
+
+    @test
+    func anEmptyKeySetDoesNotReplaceGoodKeys(): void {
+        let idp = mock.MockProvider();
+        let keys = jwks.KeySet(idp.issuer + "/jwks", {"transport": idp, "clock": idp.clock()});
+        let checks = {"now": idp.now};
+        string good = idp.sign(idp.idClaims());
+        keys.verify(good, checks);
+        idp.now += 60;
+        idp.reply(idp.issuer + "/jwks", 200, {"keys": []});
+        let forged = good.substring(0, good.length() - 8) + "AAAAAAAA";
+        this.refuses("bad_signature", func(): any { return keys.verify(forged, checks); });
+        keys.verify(good, checks);
+    }
+
+    @test
+    func tenantListsNeedASharedTenant(): void {
+        this.assertThrowsOf(
+            func(): any { return discover(mock.MockProvider(), {"allowedTenants": ["x"]}); },
+            "ValueError"
+        );
     }
 
     @test

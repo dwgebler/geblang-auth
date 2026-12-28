@@ -155,9 +155,22 @@ export class IntrospectionVerifier implements Verifier {
         if (claims == null) {
             throw errors.AuthError("invalid_token", "the token is not active");
         }
-        ?int expiry = support.wholeNumber(claims["exp"] ?? null);
-        if (expiry != null && this.client.now() >= expiry) {
+        /* The hint above is only a hint: a provider may just as well report on a refresh token. */
+        for (name, accepted in {
+            "token_type": ["bearer", "access_token"],
+            "typ": ["bearer", "at+jwt", "jwt"],
+        }) {
+            let kind = claims[name] ?? null;
+            if (kind != null && !(kind instanceof string && accepted.contains((kind as string).lower()))) {
+                throw errors.AuthError("unsupported_token", "the token is not a bearer access token");
+            }
+        }
+        int now = this.client.now();
+        if ((claims["exp"] ?? null) != null && now >= jwt.timeClaim(claims, "exp")) {
             throw errors.AuthError("token_expired", "the token has expired");
+        }
+        if ((claims["nbf"] ?? null) != null && now + 30 < jwt.timeClaim(claims, "nbf")) {
+            throw errors.AuthError("token_not_yet_valid", "the token is not valid yet");
         }
         if (!this.audience.isEmpty()) {
             let aud = claims["aud"] ?? null;

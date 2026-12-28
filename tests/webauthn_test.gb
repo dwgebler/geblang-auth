@@ -45,8 +45,8 @@ class WebAuthnTest extends base.AuthTest {
             this.assertEquals(["internal", "hybrid"], stored.transports);
             this.assertTrue(stored.backedUp);
             this.assertFalse(stored.attestationTrusted);
-            for (known in [[], [stored]]) {
-                let login = rp.beginAuthentication(known as list<webauthn.Credential>);
+            for (known in [null, [stored]]) {
+                let login = rp.beginAuthentication(known as ?list<webauthn.Credential>);
                 let answer = key.get(login.options);
                 this.assertEquals(stored.id, webauthn.credentialId(answer));
                 let done = rp.finishAuthentication(login.flow, answer, stored);
@@ -247,6 +247,15 @@ class WebAuthnTest extends base.AuthTest {
         this.refuses(
             "bad_signature",
             func(): any { return rp.finishAuthentication(login.flow, answer, stored); }
+        );
+    }
+
+    @test
+    func confirmingAUserWithoutPasskeysIsRefused(): void {
+        this.assertThrowsOf(
+            func(): any { return site().beginAuthentication([]); },
+            "ValueError",
+            "has no credentials"
         );
     }
 

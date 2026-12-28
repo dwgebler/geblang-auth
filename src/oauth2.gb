@@ -5,6 +5,7 @@ import datetime;
 import gebauth.errors as errors;
 import gebauth.support as support;
 import gebauth.transport as transport;
+import json;
 
 const list<string> CLIENT_OPTIONS = [
     "clientId",
@@ -13,6 +14,7 @@ const list<string> CLIENT_OPTIONS = [
     "privateKey",
     "keyId",
     "signingAlg",
+    "assertionAudience",
     "redirectUri",
     "scopes",
     "issuer",
@@ -40,6 +42,7 @@ const list<string> RESERVED_PARAMS = [
     "nonce",
     "code_challenge",
     "code_challenge_method",
+    "max_age",
     "request",
     "request_uri",
 ];
@@ -93,19 +96,23 @@ export class Flow {
     ?string nonce;
     ?int maxAge;
     int expiresAt;
+    /** Identifies the client that started this, so no other provider's client can finish it. */
+    string client;
 
     func Flow(dict<string, any> data) {
         let state = data["state"] ?? null;
         let verifier = data["codeVerifier"] ?? null;
         let target = data["redirectUri"] ?? null;
+        let owner = data["client"] ?? null;
         let expiry = support.wholeNumber(data["expiresAt"] ?? null);
-        if (!(state instanceof string) || !(verifier instanceof string) || !(target instanceof string) || expiry == null) {
+        if (!(owner instanceof string) || !(state instanceof string) || !(verifier instanceof string) || !(target instanceof string) || expiry == null) {
             throw errors.AuthError("invalid_flow", "the stored sign-in flow is not valid");
         }
         this.state = state as string;
         this.codeVerifier = verifier as string;
         this.redirectUri = target as string;
         this.expiresAt = expiry;
+        this.client = owner as string;
         this.nonce = textField(data, "nonce");
         this.maxAge = support.wholeNumber(data["maxAge"] ?? null);
         this.scopes = support.stringsOption("Flow", data, "scopes", []);
@@ -121,6 +128,7 @@ export class Flow {
             "nonce": this.nonce,
             "maxAge": this.maxAge,
             "expiresAt": this.expiresAt,
+            "client": this.client,
         };
     }
 
@@ -204,6 +212,8 @@ export class Client {
     string privateKey;
     string keyId;
     string signingAlg;
+    /** The `aud` of private_key_jwt assertions: the issuer when known, else the token endpoint. */
+    string assertionAudience;
     dict<string, string> endpoints;
     int flowTtlSeconds;
     dict<string, any> params;
@@ -230,6 +240,12 @@ export class Client {
         this.privateKey = support.stringOption("oauth2.Client", opts, "privateKey");
         this.keyId = support.stringOption("oauth2.Client", opts, "keyId");
         this.signingAlg = support.stringOption("oauth2.Client", opts, "signingAlg", "RS256");
+        this.assertionAudience = support.stringOption(
+            "oauth2.Client",
+            opts,
+            "assertionAudience",
+            this.issuer
+        );
         this.authMethod = support.stringOption(
             "oauth2.Client",
             opts,
@@ -278,6 +294,20 @@ export class Client {
         return value as string;
     }
 
+    /* Every part counts, since a hostile provider can publish some of an honest one's endpoints. */
+    func _identity(): string {
+        return bytes.toBase64Url(
+            support.sha256(
+                json.stringify([
+                    this.issuer,
+                    this.clientId,
+                    this.endpoints["authorization"] ?? "",
+                    this.endpoints["token"] ?? "",
+                ])
+            )
+        );
+    }
+
     /* Client authentication for a request to `address`, added to its headers and fields. */
     func _authenticate(dict<string, string> headers, dict<string, any> fields): void {
         if (this.authMethod == "basic") {
@@ -300,7 +330,8 @@ export class Client {
                 {
                     "iss": this.clientId,
                     "sub": this.clientId,
-                    "aud": this.endpoint("token"),
+                    /* Not the token endpoint, which a hostile provider can publish as its own. */
+                    "aud": this.assertionAudience.isEmpty() ? this.endpoint("token") : this.assertionAudience,
                     "jti": support.randomToken(16),
                     "iat": now,
                     "exp": now + 60,
@@ -364,7 +395,8 @@ export class Client {
             "redirectUri": target,
             "scopes": scopes,
             "nonce": opts["nonce"] ?? null,
-            "maxAge": opts["maxAge"] ?? null,
+            "maxAge": (opts["maxAge"] ?? null) == null ? null : support.intOption("begin", opts, "maxAge", 0, 0),
+            "client": this._identity(),
             "expiresAt": this.now() + this.flowTtlSeconds,
         });
         dict<string, any> query = {
@@ -406,6 +438,9 @@ export class Client {
         ?string state = support.singleParam(params, "state");
         if (state == null || !support.same(state, flow.state)) {
             throw errors.AuthError("state_mismatch", "the callback does not belong to this sign-in");
+        }
+        if (flow.client != this._identity()) {
+            throw errors.AuthError("wrong_provider", "the sign-in was started with a different provider");
         }
         if (this.now() >= flow.expiresAt) {
             throw errors.AuthError("flow_expired", "the sign-in took too long");

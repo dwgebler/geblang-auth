@@ -53,11 +53,14 @@ export class Login {
 export class LogoutNotice {
     ?string subject;
     ?string sessionId;
+    /** The provider that sent it. Match users on `issuer` and `subject` together. */
+    string issuer;
     /** Remember this until `expiresAt` and ignore repeats. */
     string tokenId;
     int expiresAt;
 
-    func LogoutNotice(?string subject, ?string sessionId, string tokenId, int expiresAt) {
+    func LogoutNotice(string issuer, ?string subject, ?string sessionId, string tokenId, int expiresAt) {
+        this.issuer = issuer;
         this.subject = subject;
         this.sessionId = sessionId;
         this.tokenId = tokenId;
@@ -106,6 +109,9 @@ export class Client {
             }
         }
         this.allowedTenants = support.stringsOption("oidc.Client", opts, "allowedTenants", []);
+        if (!this.allowedTenants.isEmpty() && this.issuerTemplate.isEmpty()) {
+            throw ValueError("oidc.Client: allowedTenants works only with a shared tenant");
+        }
         this.allowHs256 = support.boolOption("oidc.Client", opts, "allowHs256", false);
         if (this.allowHs256 && !(this.oauth.clientSecret instanceof string)) {
             throw ValueError("oidc.Client: allowHs256 needs a clientSecret");
@@ -134,6 +140,10 @@ export class Client {
     func finish(oauth2.Flow flow, dict<string, any> params): Login {
         if (flow.nonce == null) {
             throw errors.AuthError("invalid_flow", "the stored sign-in flow has no nonce");
+        }
+        ?string source = support.singleParam(params, "iss");
+        if (source != null && !this.issuerTemplate.isEmpty() && !this._fitsTemplate(source)) {
+            throw errors.AuthError("issuer_mismatch", "the callback came from a different provider");
         }
         let tokens = this.oauth.finish(flow, params);
         if (tokens.idToken == null) {
@@ -174,6 +184,14 @@ export class Client {
         return claims;
     }
 
+    func _fitsTemplate(string issuer): bool {
+        let parts = this.issuerTemplate.split("{tenantid}");
+        string start = parts[0] as string;
+        string end = parts.length() > 1 ? parts[1] as string : "";
+        int stop = issuer.length() - end.length();
+        return stop > start.length() && issuer.startsWith(start) && issuer.endsWith(end) && issuer.substring(start.length(), stop).isUuid();
+    }
+
     /* Microsoft's shared endpoints put the user's tenant in the issuer, so it is rebuilt from a checked tid. */
     func _checkTenant(dict<string, any> claims): void {
         string tenant = jwt.stringClaim(claims, "tid").lower();
@@ -191,6 +209,10 @@ export class Client {
      */
     func verifyIdToken(string idToken, dict<string, any> expected = {}): dict<string, any> {
         support.checkOptions("verifyIdToken", expected, ["nonce", "maxAge", "accessToken"]);
+        let kind = jwt.header(idToken)["typ"] ?? null;
+        if (kind instanceof string && (kind as string).lower().removePrefix("application/") == "at+jwt") {
+            throw errors.AuthError("unsupported_token", "an access token is not an ID token");
+        }
         let claims = this._verify(idToken);
         jwt.stringClaim(claims, "sub");
         let azp = claims["azp"] ?? null;
@@ -209,8 +231,8 @@ export class Client {
                 throw errors.AuthError("nonce_mismatch", "the ID token does not belong to this sign-in");
             }
         }
-        ?int maxAge = support.wholeNumber(expected["maxAge"] ?? null);
-        if (maxAge != null && this.oauth.now() > jwt.timeClaim(claims, "auth_time") + maxAge + this.leewaySeconds) {
+        int maxAge = support.intOption("verifyIdToken", expected, "maxAge", -1, 0);
+        if (maxAge >= 0 && this.oauth.now() > jwt.timeClaim(claims, "auth_time") + maxAge + this.leewaySeconds) {
             throw errors.AuthError("login_too_old", "the user must sign in again");
         }
         let accessToken = expected["accessToken"] ?? null;
@@ -271,6 +293,7 @@ export class Client {
             throw errors.AuthError("invalid_claim", "the logout token names no user or session");
         }
         return LogoutNotice(
+            jwt.stringClaim(claims, "iss"),
             subject,
             session,
             jwt.stringClaim(claims, "jti"),
@@ -314,6 +337,11 @@ export func fetchObject(transport.Transport carrier, string address, string acce
  * it. `opts` takes `clientId`, `clientSecret`, `redirectUri` and the other
  * client options, which override what was discovered. Makes a request, so
  * call it once at startup and share the client.
+ *
+ * Give each provider its own redirect address: that is what stops a
+ * hostile provider from passing on another one's sign-in. If customers
+ * can choose the issuer, pass an `HttpTransport` with
+ * `blockPrivateNetworks`, since a configuration can name any address.
  */
 export func discover(string issuer, dict<string, any> opts): Client {
     support.requireSecureUrl("discover: issuer", issuer);

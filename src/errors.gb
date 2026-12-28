@@ -15,8 +15,8 @@ export class AuthError extends RuntimeError {
 
 /**
  * The provider answered with an OAuth2 error. `providerCode` is its error
- * code, such as "invalid_grant". `description` is the provider's own text:
- * treat it as untrusted and escape it before showing it.
+ * code, such as "invalid_grant", and `description` its own text. Treat both
+ * as untrusted, and escape them before showing them.
  */
 export class ProviderError extends AuthError {
     string providerCode;

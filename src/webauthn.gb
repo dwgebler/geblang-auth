@@ -11,6 +11,10 @@ import url;
 /** Whether the user must prove who they are (PIN or biometrics), not only that they are present. */
 const list<string> VERIFICATION = ["required", "preferred", "discouraged"];
 
+const int MAX_ATTESTATION_BYTES = 65536;
+
+const string NO_MODEL = "00000000-0000-0000-0000-000000000000";
+
 /**
  * A registered passkey. Store every field, with a unique index on `id`:
  * that index is what stops one passkey being claimed by two accounts.
@@ -377,23 +381,29 @@ export class RelyingParty {
     }
 
     /**
-     * Starts a sign-in. Pass the user's credentials when you already know
-     * who is signing in, or none to let the user pick a passkey.
+     * Starts a sign-in. Leave out `credentials` to let anyone pick a passkey:
+     * the owner of the credential used is then who signed in. To confirm a
+     * user you already know, pass their credentials. An empty list is
+     * refused, because it would otherwise accept a passkey of any user.
      */
-    func beginAuthentication(list<Credential> credentials = [], dict<string, any> opts = {}): Ceremony {
+    func beginAuthentication(?list<Credential> credentials = null, dict<string, any> opts = {}): Ceremony {
         support.checkOptions("beginAuthentication", opts, ["userVerification", "hints"]);
+        if (credentials != null && credentials.isEmpty()) {
+            throw ValueError("beginAuthentication: the user has no credentials");
+        }
+        list<Credential> known = credentials ?? [];
         string verification = this._verification(opts);
         let flow = this._flow(
             "authentication",
             verification,
-            credentials.isEmpty() ? "" : credentials[0].userHandle,
-            [item.id for item in credentials]
+            known.isEmpty() ? "" : known[0].userHandle,
+            [item.id for item in known]
         );
         dict<string, any> options = {
             "rpId": this.id,
             "challenge": flow.challenge,
             "timeout": this.timeoutSeconds * 1000,
-            "allowCredentials": this._descriptors(credentials),
+            "allowCredentials": this._descriptors(known),
             "userVerification": verification,
         };
         if (opts.contains("hints")) {
@@ -463,7 +473,11 @@ export class RelyingParty {
             "webauthn.create",
             flow
         );
-        let object = cbor.decodeMap(binary(answer, "attestationObject"));
+        bytes encoded = binary(answer, "attestationObject");
+        if (encoded.length() > MAX_ATTESTATION_BYTES) {
+            throw errors.AuthError("malformed_response", "the attestation object is too large");
+        }
+        let object = cbor.decodeMap(encoded);
         let format = object["fmt"] ?? null;
         let statement = object["attStmt"] ?? null;
         let rawData = object["authData"] ?? null;
@@ -479,7 +493,8 @@ export class RelyingParty {
         if (!this.algorithms.contains(key.cose)) {
             throw errors.AuthError("invalid_key", "the credential uses an algorithm that was not offered");
         }
-        string aaguid = authdata.aaguidText(data.aaguid as bytes);
+        /* A U2F statement does not cover this field, so whatever it holds proves nothing. */
+        string aaguid = format == "fido-u2f" ? NO_MODEL : authdata.aaguidText(data.aaguid as bytes);
         bool trusted = false;
         /* Without "direct" the statement was not asked for, and nothing relies on it. */
         if (this.attestation == "direct") {

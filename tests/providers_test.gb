@@ -56,6 +56,25 @@ class ProvidersTest extends base.AuthTest {
     }
 
     @test
+    func microsoftCallbacksMustNameAMicrosoftTenant(): void {
+        let idp = mock.MockProvider();
+        let c = microsoft(idp);
+        let start = c.begin();
+        for (issuer in ["https://evil.example", "https://login.microsoftonline.com/x/v2.0", "https://login.microsoftonline.com/${TENANT}/v2.0.evil.example"]) {
+            this.refuses("issuer_mismatch", func(): any {
+                return c.finish(start.flow, {"state": start.flow.state, "code": "x", "iss": issuer});
+            });
+        }
+        let real = "https://login.microsoftonline.com/${TENANT}/v2.0";
+        idp.nonce = start.flow.nonce as string;
+        idp.claims = {"tid": TENANT, "iss": real};
+        this.assertEquals(
+            real,
+            c.finish(start.flow, {"state": start.flow.state, "code": "x", "iss": real}).issuer
+        );
+    }
+
+    @test
     func microsoftCanLimitTenants(): void {
         let idp = mock.MockProvider();
         let c = microsoft(idp, {"allowedTenants": ["99999999-2222-3333-4444-555555555555"]});

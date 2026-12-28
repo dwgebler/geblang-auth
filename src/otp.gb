@@ -103,7 +103,10 @@ func matchCounter(string secret, string code, int first, int last, OtpOptions o)
 /**
  * Checks a TOTP code. Returns the time step it matched, or null. Store
  * the step with the user and pass it as `afterStep` next time, so a code
- * seen by someone else cannot be used again. `window` is how many steps
+ * seen by someone else cannot be used again. Save it with an update that
+ * applies only where the stored step is lower, and accept the code only if
+ * a row changed: otherwise two simultaneous requests could both use it.
+ * `window` is how many steps
  * of clock drift to allow either way.
  */
 export func verifyTotp(string secret, string code, int now, int afterStep = -1, int window = 1, ?OtpOptions options = null): ?int {

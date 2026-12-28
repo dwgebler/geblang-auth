@@ -1,4 +1,5 @@
 module gebauth.webauthn.metadata;
+import crypt;
 import datetime;
 import gebauth.errors as errors;
 import gebauth.jwt as jwt;
@@ -19,7 +20,8 @@ const list<string> COMPROMISED = [
  * The FIDO Metadata Service list of authenticator models (MDS3). Download
  * the BLOB from https://mds3.fidoalliance.org/ yourself, store it, and
  * replace it before `nextUpdate`. `roots` holds the PEM root certificate
- * that signs the BLOB, obtained separately from it.
+ * that signs the BLOB, obtained separately from it. That root also signs
+ * other companies' certificates, so the signer's name is checked too.
  */
 export class Metadata {
     /** Refuse a new BLOB whose number is lower than the one already held. */
@@ -28,7 +30,7 @@ export class Metadata {
     string nextUpdate;
     dict<string, any> _entries;
 
-    func Metadata(string blob, list<string> roots, int now = datetime.nowUnix() as int) {
+    func Metadata(string blob, list<string> roots, int now = datetime.nowUnix() as int, string signer = "mds.fidoalliance.org") {
         let head = jwt.header(blob.trim());
         let raw = head["x5c"] ?? null;
         if (!(raw instanceof list) || (raw as list<any>).isEmpty()) {
@@ -44,6 +46,10 @@ export class Metadata {
         }
         if (!attestation.isTrusted(chain, roots, now)) {
             throw errors.AuthError("invalid_metadata", "the metadata is not signed by a trusted authority");
+        }
+        let subject = (crypt.parseCert(chain[0]) as dict<string, any>)["subject"] as dict<string, any>;
+        if ((subject["commonName"] ?? null) != signer) {
+            throw errors.AuthError("invalid_metadata", "the metadata was signed by someone else");
         }
         string alg = head["alg"] as string;
         if (!jwt.PUBLIC_KEY_ALGS.contains(alg)) {

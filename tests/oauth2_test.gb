@@ -196,6 +196,63 @@ class OAuth2Test extends base.AuthTest {
     }
 
     @test
+    func assertionsNeverNameABorrowedTokenEndpoint(): void {
+        /* A hostile provider publishes an honest one's token endpoint, hoping for an assertion it can use there. */
+        let idp = mock.MockProvider();
+        let evil = client(idp, {
+            "clientSecret": null,
+            "privateKey": idp.key,
+            "signingAlg": "ES256",
+            "issuer": "https://evil.example",
+            "tokenEndpoint": "https://honest.example/token",
+            "pushedAuthorizationEndpoint": "https://evil.example/par",
+        });
+        idp.reply("https://evil.example/par", 201, {"request_uri": "urn:x"});
+        evil.begin();
+        let assertion = idp.last()["form"]["client_assertion"] as string;
+        this.assertEquals("https://evil.example", crypt.jwtDecode(assertion)["payload"]["aud"]);
+        let chosen = client(idp, {
+            "clientSecret": null,
+            "privateKey": idp.key,
+            "signingAlg": "ES256",
+            "assertionAudience": "https://x.example/token",
+        });
+        chosen.clientCredentials();
+        this.assertEquals(
+            "https://x.example/token",
+            crypt.jwtDecode(idp.last()["form"]["client_assertion"] as string)["payload"]["aud"]
+        );
+    }
+
+    @test
+    func aFlowBelongsToTheProviderThatStartedIt(): void {
+        let idp = mock.MockProvider();
+        let start = client(idp).begin();
+        let params = {"state": start.flow.state, "code": "c"};
+        for (change in [{"issuer": "https://other.example"}, {"clientId": "client-2"}, {"tokenEndpoint": "https://other.example/token"}, {"authorizationEndpoint": "https://other.example/a"}]) {
+            this.refuses("wrong_provider", func(): any {
+                return client(idp, change as dict<string, any>).finish(start.flow, params);
+            });
+        }
+        let unbound = start.flow.toDict();
+        unbound.remove("client");
+        this.refuses("invalid_flow", func(): any { return oauth2.Flow(unbound); });
+    }
+
+    @test
+    func maxAgeIsNeverSilentlyDropped(): void {
+        let c = client(mock.MockProvider());
+        for (bad in ["300", 300.0f, -1]) {
+            this.assertThrowsOf(func(): any { return c.begin({"maxAge": bad}); }, "ValueError");
+        }
+        this.assertThrowsOf(
+            func(): any { return c.begin({"params": {"max_age": 60}}); },
+            "ValueError"
+        );
+        this.assertEquals(0, c.begin({"maxAge": 0}).flow.maxAge);
+    }
+
+    @test
     func clientAuthenticationMethods(): void {
         let idp = mock.MockProvider();
         client(idp, {"authMethod": "post"}).clientCredentials(["api"]);
@@ -208,7 +265,7 @@ class OAuth2Test extends base.AuthTest {
         let assertion = idp.last()["form"]["client_assertion"] as string;
         let claims = crypt.jwtVerify(assertion, crypt.publicKey(idp.key), {
             "now": idp.now,
-            "audience": idp.issuer + "/token",
+            "audience": idp.issuer,
         });
         this.assertNotNull(claims);
         this.assertEquals("client-1", claims["sub"]);

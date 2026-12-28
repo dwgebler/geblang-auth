@@ -43,6 +43,11 @@ let login = google.finish(flow, query);
 Find the account by `login.issuer` and `login.subject` together. Do not link accounts by email address
 alone. `login.verifiedEmail()` is null unless the provider vouches for the address.
 
+Give each provider its own `redirectUri`. `finish` also refuses a flow that another provider started.
+
+If the client signs in to the provider with a key (`privateKey`), its assertion names the issuer as
+audience. A provider that insists on its token address needs `assertionAudience`.
+
 For any other OpenID Connect provider, use `oidc.discover(issuer, options)`. Apple posts its callback
 from its own site, so the cookie holding that flow needs `SameSite=None; Secure`.
 
@@ -67,6 +72,9 @@ let start = site.beginAuthentication();
 let stored = findPasskey(webauthn.credentialId(answer));
 let result = site.finishAuthentication(flow, answer, stored);
 ```
+
+To confirm a user who is already signed in, pass their passkeys: `beginAuthentication(user.passkeys)`. An
+empty list is refused, because it would let anyone's passkey answer.
 
 - Store credentials with a unique index on `id`, and save `result.credential` after each sign-in.
 - `userHandle` is kept on the user's device: use a random id, never an email address.
@@ -97,7 +105,8 @@ string address = otp.totpUri(secret, "Example", "ada@example.com");    # show as
 ?int step = otp.verifyTotp(secret, code, now, afterStep: user.lastStep);
 ```
 
-Null means the code is wrong. Otherwise save the step, so the code cannot be used again. Always limit failed attempts.
+Null means the code is wrong. Otherwise save the step, so the code cannot be used again.
+Save it with a condition, such as `UPDATE ... WHERE last_step < ?`, and accept the code only if a row changed. Always limit failed attempts.
 
 ## Errors
 

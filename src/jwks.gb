@@ -5,6 +5,13 @@ import gebauth.jwt as jwt;
 import gebauth.support as support;
 import gebauth.transport as transport;
 
+/* How many lifetimes old keys may be used for while the provider is down. */
+const int STALE_FACTOR = 24;
+
+func unavailable(): errors.AuthError {
+    return errors.AuthError("keys_unavailable", "the provider's signing keys could not be read");
+}
+
 /**
  * A provider's signing keys, fetched on demand and cached. Safe to share
  * between requests. When a token names a key we do not have, the set is
@@ -21,6 +28,7 @@ export class KeySet {
     int _fetchedAt;
     int _triedAt;
     sync.Mutex _lock;
+    sync.Mutex _fetching;
 
     func KeySet(string address, dict<string, any> opts = {}) {
         support.checkOptions("KeySet", opts, [
@@ -38,47 +46,99 @@ export class KeySet {
         this._fetchedAt = 0;
         this._triedAt = 0;
         this._lock = sync.Mutex();
+        this._fetching = sync.Mutex();
     }
 
-    func _fetch(int now): void {
+    /* Whether this caller may contact the provider now. One caller per cooldown may. */
+    func _claim(int now): bool {
+        this._lock.lock();
+        defer this._lock.unlock();
+        if (this._triedAt > 0 && now - this._triedAt < this.cooldownSeconds) {
+            return false;
+        }
         this._triedAt = now;
+        return true;
+    }
+
+    /* Called with only `_fetching` held, so tokens signed with a cached key never wait for the network. */
+    func _fetch(int now): void {
         let reply = this.carrier.send("GET", this.address, {"Accept": "application/json"}, "");
         let document = reply.isOk() ? reply.object() : null;
-        if (document == null || !((document["keys"] ?? null) instanceof list)) {
-            throw errors.AuthError("keys_unavailable", "the provider's signing keys could not be read");
+        let keys = document == null ? null : document["keys"] ?? null;
+        if (!(keys instanceof list) || (keys as list<any>).isEmpty()) {
+            throw unavailable();
         }
+        this._lock.lock();
+        defer this._lock.unlock();
         this._keys = document;
         this._fetchedAt = now;
+    }
+
+    /* The cached keys if they are younger than `limit` seconds. */
+    func _cached(int now, int limit): ?dict<string, any> {
+        this._lock.lock();
+        defer this._lock.unlock();
+        return this._keys != null && now - this._fetchedAt < limit ? this._keys : null;
+    }
+
+    func _document(int now): dict<string, any> {
+        ?dict<string, any> found = this._cached(now, this.ttlSeconds);
+        if (found != null) {
+            return found;
+        }
+        int limit = this.ttlSeconds * STALE_FACTOR;
+        if (this._cached(now, limit) != null) {
+            /* One request renews the keys while the others go on using them. */
+            if (this._claim(now)) {
+                this._fetching.lock();
+                defer this._fetching.unlock();
+                try {
+                    this._fetch(now);
+                } catch (errors.AuthError e) {
+                    /* A provider outage must not end every login while we still hold keys. */
+                }
+            }
+        } else {
+            this._fetching.lock();
+            defer this._fetching.unlock();
+            /* Another request may have fetched them while this one waited. */
+            if (this._cached(now, limit) == null && this._claim(now)) {
+                this._fetch(now);
+            }
+        }
+        found = this._cached(now, limit);
+        if (found == null) {
+            throw unavailable();
+        }
+        return found;
     }
 
     /** The keys that fit a token header, refetching once if there are none or `refresh` is set. */
     func candidates(dict<string, any> head, bool refresh = false): list<dict<string, any>> {
         int now = (this.clock)() as int;
-        this._lock.lock();
-        defer this._lock.unlock();
-        bool cooling = this._triedAt > 0 && now - this._triedAt < this.cooldownSeconds;
-        if (this._keys == null || now - this._fetchedAt >= this.ttlSeconds) {
-            if (!cooling) {
-                try {
-                    this._fetch(now);
-                } catch (errors.AuthError e) {
-                    /* A provider outage must not end every login while we still hold keys. */
-                    if (this._keys == null || now - this._fetchedAt >= this.ttlSeconds * 24) {
-                        throw e;
-                    }
+        let document = this._document(now);
+        let found = jwt.candidates(document, head);
+        if (!refresh && !found.isEmpty()) {
+            return found;
+        }
+        /* Waits for a fetch already under way, which may bring the missing key. */
+        this._fetching.lock();
+        defer this._fetching.unlock();
+        if (this._claim(now)) {
+            try {
+                this._fetch(now);
+            } catch (errors.AuthError e) {
+                /* After a bad signature, that is the better answer. */
+                if (!refresh) {
+                    throw e;
                 }
-                cooling = true;
             }
         }
-        if (this._keys == null || now - this._fetchedAt >= this.ttlSeconds * 24) {
-            throw errors.AuthError("keys_unavailable", "the provider's signing keys could not be read");
-        }
-        let found = jwt.candidates(this._keys as dict<string, any>, head);
-        if ((refresh || found.isEmpty()) && !cooling) {
-            this._fetch(now);
-            found = jwt.candidates(this._keys as dict<string, any>, head);
-        }
-        return found;
+        /* Not `_document`, which may take the lock held here. */
+        return jwt.candidates(
+            this._cached(now, this.ttlSeconds * STALE_FACTOR) ?? document,
+            head
+        );
     }
 
     /** Verifies a token against this set. `checks` takes the jwtVerifyDetailed options. */
