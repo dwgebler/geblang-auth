@@ -1,0 +1,151 @@
+import gebauth.errors as errors;
+import gebauth.webauthn as webauthn;
+import gebauth.webauthn.browser as browser;
+import http;
+import io;
+import json;
+import secrets;
+import store;
+
+/*
+ * Creates accounts and signs in with nothing but passkeys:
+ *
+ *   geblang examples/passkeys.gb
+ *
+ * Then open http://localhost:8080. Use that address, not 127.0.0.1: browsers
+ * allow passkeys only on https sites and on localhost.
+ */
+
+string port = secrets.getEnv("PORT") ?? "8080";
+let site = webauthn.RelyingParty({
+    "id": "localhost",
+    "name": "Passkey example",
+    "origins": ["http://localhost:" + port],
+});
+/* A real site would use a session cookie and a database for these. */
+let flows = store.Store();
+let passkeys = store.Store();
+
+const string PAGE = '''<!doctype html>
+<title>Passkeys</title>
+<p><input id=name placeholder="Your name"> <button id=create>Create an account</button></p>
+<p><button id=enter>Sign in</button></p>
+<p id=result></p>
+<script type=module>
+import { register, signIn } from "/passkeys.js";
+
+const post = async (path, body) => {
+  const reply = await fetch(path, { method: "POST", body: JSON.stringify(body) });
+  const data = await reply.json();
+  if (!reply.ok) throw new Error(data.error);
+  return data;
+};
+const run = (id, action) => {
+  document.getElementById(id).onclick = async () => {
+    const result = document.getElementById("result");
+    try {
+      result.textContent = await action();
+    } catch (e) {
+      result.textContent = "Failed: " + e.message;
+    }
+  };
+};
+run("create", async () => {
+  const start = await post("/register/start", { name: document.getElementById("name").value });
+  await post("/register/finish", { flow: start.flow, answer: await register(start.options) });
+  return "Account created";
+});
+run("enter", async () => {
+  const start = await post("/sign-in/start", {});
+  const done = await post("/sign-in/finish", { flow: start.flow, answer: await signIn(start.options) });
+  return "Signed in as " + done.name;
+});
+</script>
+''';
+
+/* Keeps the flow on the server, and gives the browser only a random name for it. */
+func begin(webauthn.Ceremony start, string name): http.Response {
+    string id = secrets.randomHex(16);
+    flows.set(id, {"flow": start.flow.toDict(), "name": name});
+    return http.jsonResponse({"flow": id, "options": start.options});
+}
+
+/* Deleted as it is read, so that it works only once. */
+func take(dict<string, any> body): dict<string, any> {
+    string id = "${body["flow"] ?? ""}";
+    let found = flows.get(id);
+    if (found == null || !flows.delete(id)) {
+        throw errors.AuthError("flow_expired", "start again");
+    }
+    return found as dict<string, any>;
+}
+
+func startRegistration(dict<string, any> body): http.Response {
+    string name = "${body["name"] ?? ""}".trim();
+    if (name.isEmpty()) {
+        return http.jsonResponse({"error": "Enter a name"}, 400);
+    }
+    /* The user's id: random, because it is stored on their device. */
+    return begin(site.beginRegistration(secrets.randomHex(16), name), name);
+}
+
+func finishRegistration(dict<string, any> body): http.Response {
+    let saved = take(body);
+    let credential = site.finishRegistration(
+        webauthn.Flow(saved["flow"] as dict<string, any>),
+        body["answer"] as dict<string, any>
+    );
+    /* In a database, a unique index on the id does this. */
+    let row = {"name": saved["name"], "credential": credential.toDict()};
+    if (!passkeys.compareAndSet(credential.id, null, row)) {
+        return http.jsonResponse({"error": "That passkey is already registered"}, 409);
+    }
+    return http.jsonResponse({"ok": true});
+}
+
+func finishSignIn(dict<string, any> body): http.Response {
+    let saved = take(body);
+    let answer = body["answer"] as dict<string, any>;
+    let row = passkeys.get(webauthn.credentialId(answer));
+    if (row == null) {
+        return http.jsonResponse({"error": "That passkey is not registered here"}, 400);
+    }
+    let result = site.finishAuthentication(
+        webauthn.Flow(saved["flow"] as dict<string, any>),
+        answer,
+        webauthn.Credential(row["credential"] as dict<string, any>)
+    );
+    passkeys.set(
+        result.credential.id,
+        {"name": row["name"], "credential": result.credential.toDict()}
+    );
+    /* A real site would now start a session for the passkey's owner. */
+    return http.jsonResponse({"name": row["name"]});
+}
+
+func handle(http.Request request): http.Response {
+    if (request.method == "GET") {
+        return match (request.path) {
+            case "/" => http.response(PAGE, 200).withHeader("Content-Type", "text/html; charset=utf-8");
+            case "/passkeys.js" => http.response(browser.SCRIPT, 200).withHeader("Content-Type", "text/javascript");
+            default => http.response("Not found", 404);
+        };
+    }
+    try {
+        let body = json.parse(request.body) as dict<string, any>;
+        return match (request.path) {
+            case "/register/start" => startRegistration(body);
+            case "/register/finish" => finishRegistration(body);
+            case "/sign-in/start" => begin(site.beginAuthentication(), "");
+            case "/sign-in/finish" => finishSignIn(body);
+            default => http.jsonResponse({"error": "Not found"}, 404);
+        };
+    } catch (errors.AuthError e) {
+        return http.jsonResponse({"error": e.message, "code": e.code}, 400);
+    } catch (Error e) {
+        return http.jsonResponse({"error": "The request is not valid"}, 400);
+    }
+}
+
+io.println("Open http://localhost:" + port);
+http.serve("127.0.0.1:" + port, handle);

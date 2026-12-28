@@ -17,7 +17,9 @@ io.println("same code again: ${otp.verifyTotp(secret, code, now, afterStep: step
 string key = "replace-with-32-random-bytes-from-your-secrets";
 let codes = recovery.generate(key, "user-1", 3);
 io.println("recovery codes: ${codes.codes.length()}");
-io.println("first one matches: ${recovery.find(key, "user-1", codes.codes[0], codes.hashes) != null}");
+io.println(
+    "first one matches: ${recovery.find(key, "user-1", codes.codes[0], codes.hashes) != null}"
+);
 
 let site = webauthn.RelyingParty({
     "id": "example.com",

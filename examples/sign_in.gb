@@ -1,0 +1,111 @@
+import encoding;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import gebauth.providers as providers;
+import http;
+import io;
+import secrets;
+import store;
+import url;
+
+/*
+ * A site with one "Sign in" link. Register http://localhost:8080/callback
+ * with your provider, then:
+ *
+ *   CLIENT_ID=... CLIENT_SECRET=... geblang examples/sign_in.gb
+ *
+ * This signs in with GitHub. For any OpenID Connect provider, also set ISSUER,
+ * such as ISSUER=https://accounts.google.com.
+ */
+
+string port = secrets.getEnv("PORT") ?? "8080";
+string site = "http://localhost:" + port;
+
+func provider(): any {
+    dict<string, any> options = {
+        "clientId": secrets.requireEnv("CLIENT_ID"),
+        "clientSecret": secrets.requireEnv("CLIENT_SECRET"),
+        "redirectUri": site + "/callback",
+    };
+    let issuer = secrets.getEnv("ISSUER");
+    return issuer == null ? providers.github(options) : oidc.discover(issuer as string, options);
+}
+
+/* One client serves every request. */
+let client = provider();
+/* What the server knows about each browser. A real site would use a database. */
+let sessions = store.Store();
+
+func cookieOf(http.Request request): string {
+    for (part in ((request.headers["Cookie"] ?? "") as string).split("; ")) {
+        if (part.startsWith("session=")) {
+            return part.substring(8);
+        }
+    }
+    return "";
+}
+
+/* Always a new id, so that nobody can plant one in the browser before the sign-in. */
+func withSession(http.Response reply, dict<string, any> data): http.Response {
+    string id = secrets.randomHex(32);
+    sessions.set(id, data);
+    /* On a real site, which has https, add "; Secure". */
+    return reply.withHeader("Set-Cookie", "session=${id}; Path=/; HttpOnly; SameSite=Lax");
+}
+
+func page(string body, int status = 200): http.Response {
+    return http.response("<!doctype html><title>Example</title>" + body, status).withHeader(
+        "Content-Type",
+        "text/html; charset=utf-8"
+    );
+}
+
+func home(http.Request request): http.Response {
+    let session = sessions.get(cookieOf(request));
+    if (session == null || !(session as dict<string, any>).contains("user")) {
+        return page("<a href=/sign-in>Sign in</a>");
+    }
+    return page(
+        "<p>Signed in as ${encoding.htmlEscape(session["user"] as string)}</p><form method=post action=/sign-out><button>Sign out</button></form>"
+    );
+}
+
+func signIn(): http.Response {
+    let start = client.begin();
+    return withSession(http.redirect(start.url, 303), {"flow": start.flow.toDict()});
+}
+
+func callback(http.Request request): http.Response {
+    string id = cookieOf(request);
+    let session = sessions.get(id);
+    /* Deleted before it is used, so that it works only once. */
+    if (session == null || !(session as dict<string, any>).contains("flow") || !sessions.delete(id)) {
+        return page("<p>That sign-in has expired. <a href=/sign-in>Try again</a></p>", 400);
+    }
+    try {
+        let login = client.finish(
+            oauth2.Flow(session["flow"] as dict<string, any>),
+            url.parse("/?" + request.query)["query"] as dict<string, any>
+        );
+        /* Here, find or create your own user by login.issuer and login.subject together. */
+        string name = (login.claims["name"] ?? login.subject) as string;
+        return withSession(http.redirect("/", 303), {"user": name});
+    } catch (errors.AuthError e) {
+        io.println("sign-in failed: ${e.code}: ${e.message}");
+        return page("<p>The sign-in did not work. <a href=/sign-in>Try again</a></p>", 400);
+    }
+}
+
+func handle(http.Request request): http.Response {
+    return match ("${request.method} ${request.path}") {
+        case "GET /" => home(request);
+        case "GET /sign-in" => signIn();
+        case "GET /callback" => callback(request);
+        case "POST /sign-out" => withSession(http.redirect("/", 303), {});
+        default => page("<p>Not found</p>", 404);
+    };
+}
+
+io.println("Open ${site}");
+http.serve("127.0.0.1:" + port, handle);

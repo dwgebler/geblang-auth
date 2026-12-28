@@ -1,20 +1,7 @@
 # geblang-auth
 
-Authentication building blocks for Geblang, with no framework dependency.
-
-| Module | What it does |
-|---|---|
-| `gebauth.oidc` | OpenID Connect sign-in, logout and ID token checks |
-| `gebauth.providers` | Google, Microsoft, Apple, GitLab and GitHub |
-| `gebauth.oauth2` | OAuth2 client: code flow with PKCE, client credentials, device flow, refresh, revocation, introspection |
-| `gebauth.bearer` | Checks access tokens sent to your API, and tells clients where to sign in |
-| `gebauth.webauthn` | Passkeys and security keys |
-| `gebauth.otp` | Authenticator app codes (TOTP and HOTP) |
-| `gebauth.recovery` | Single-use recovery codes |
-
-**Status:** in development, with no release yet, so anything may still change. Every OAuth2 and OpenID Connect flow is tested
-against a real Keycloak, and passkeys against the W3C's test vectors and in Chromium with a virtual authenticator. Google,
-Microsoft, Apple, GitLab and GitHub, and physical security keys, have not been tried for real yet.
+Authentication for [Geblang](https://github.com/dwgebler/geblang): sign-in with Google, Microsoft, Apple, GitLab, GitHub or any
+OpenID Connect provider, passkeys, access tokens for APIs, and one-time codes. It works with any web framework, or none.
 
 ## Install
 
@@ -24,146 +11,71 @@ Needs Geblang 1.55.1 or later.
 geblang install https://github.com/dwgebler/geblang-auth
 ```
 
-The package never stores anything. Methods that start something return a `flow`; keep it in the
-user's server-side session, and **delete it before calling `finish`** so that it works only once.
-
-## Sign in with a provider
+## A first look
 
 ```gb
 import gebauth.oauth2 as oauth2;
 import gebauth.providers as providers;
+import secrets;
 
-# Once, at startup: this fetches the provider's configuration.
+# Once, at startup.
 let google = providers.google({
-    "clientId": clientId,
-    "clientSecret": clientSecret,
+    "clientId": secrets.requireEnv("GOOGLE_CLIENT_ID"),
+    "clientSecret": secrets.requireEnv("GOOGLE_CLIENT_SECRET"),
     "redirectUri": "https://example.com/auth/google/callback",
 });
 
-# When the user clicks "Sign in".
+# When the user clicks "Sign in": store the flow, then redirect to start.url.
 let start = google.begin();
 session["login"] = start.flow.toDict();
-# Redirect to start.url.
 
-# In the callback. `query` is a dict of the query parameters.
-let flow = oauth2.Flow(session["login"]);
+# In the callback, with `query` as a dict of the query parameters.
+let saved = session["login"] as dict<string, any>;
 session.remove("login");
-let login = google.finish(flow, query);
+let login = google.finish(oauth2.Flow(saved), query);
+# The user is login.issuer and login.subject, together.
 ```
 
-Find the account by `login.issuer` and `login.subject` together. Do not link accounts by email address
-alone. `login.verifiedEmail()` is null unless the provider vouches for the address.
+The package never stores anything itself: you keep the short-lived `flow` in the user's session, and the users in your database.
 
-Give each provider its own `redirectUri`. `finish` also refuses a flow that another provider started.
+## Try it
 
-If the client signs in to the provider with a key (`privateKey`), its assertion names the issuer as
-audience. A provider that insists on its token address needs `assertionAudience`.
+Two complete sites, each in one file:
 
-For any other OpenID Connect provider, use `oidc.discover(issuer, options)`. Apple posts its callback
-from its own site, so the cookie holding that flow needs `SameSite=None; Secure`.
+- [examples/passkeys.gb](examples/passkeys.gb) creates accounts and signs in with passkeys. It needs no setup:
 
-## Passkeys
+  ```sh
+  git clone https://github.com/dwgebler/geblang-auth && cd geblang-auth
+  GEBLANG_PATH=src geblang examples/passkeys.gb
+  ```
 
-```gb
-import gebauth.webauthn as webauthn;
+- [examples/sign_in.gb](examples/sign_in.gb) signs in with GitHub or any OpenID Connect provider.
 
-let site = webauthn.RelyingParty({
-    "id": "example.com",
-    "name": "Example",
-    "origins": ["https://example.com"],
-});
+## Guides
 
-# Register, for a user who is already signed in.
-let start = site.beginRegistration(user.publicId, user.name, existing: user.passkeys);
-# Send start.options as JSON, keep start.flow, then with the browser's answer:
-let credential = site.finishRegistration(flow, answer);
+| Guide | Module |
+|---|---|
+| [Sign in with a provider](docs/01-sign-in.md) | `gebauth.oidc`, `gebauth.providers` |
+| [Passkeys](docs/02-passkeys.md) | `gebauth.webauthn` |
+| [OAuth2: call another service's API](docs/03-oauth2.md) | `gebauth.oauth2` |
+| [Protect your own API](docs/04-protect-an-api.md), including MCP servers | `gebauth.bearer` |
+| [Authenticator apps and recovery codes](docs/05-one-time-codes.md) | `gebauth.otp`, `gebauth.recovery` |
+| [Errors](docs/06-errors.md) | `gebauth.errors` |
+| [Testing and the network](docs/07-testing.md) | `gebauth.transport` |
+| [Security checklist](docs/08-security.md) | |
 
-# Sign in.
-let start = site.beginAuthentication();
-let stored = findPasskey(webauthn.credentialId(answer));
-let result = site.finishAuthentication(flow, answer, stored);
-```
+`geblang doc src` prints every class and function. `gebauth.support` is internal and can change at any time.
 
-To confirm a user who is already signed in, pass their passkeys: `beginAuthentication(user.passkeys)`. An
-empty list is refused, because it would let anyone's passkey answer.
+## What has been tested
 
-- Store credentials with a unique index on `id`, and save `result.credential` after each sign-in.
-- `userHandle` is kept on the user's device: use a random id, never an email address.
-- When `result.userVerified` is true, the passkey counts as two factors.
-- `gebauth.webauthn.browser.SCRIPT` is the matching JavaScript, with `register` and `signIn`.
+The tests run on both Geblang backends. Every sign-in and token flow also runs against a real Keycloak server, passkeys are
+checked with the W3C's official test vectors, and the passkey example has been used in Chromium with a simulated device.
 
-## Protect an API
-
-```gb
-import gebauth.bearer as bearer;
-
-let verifier = bearer.JwtVerifier({
-    "issuer": "https://id.example.com",
-    "audience": "https://api.example.com",
-    "jwksUri": "https://id.example.com/jwks",
-});
-let access = verifier.verify(token);
-access.requireScopes(["orders:read"]);
-```
-
-A client that needs a token for one API names it with the `resource` option, such as
-`"resource": "https://api.example.com"`, and it is then sent with every sign-in and token request.
-
-### Tell clients where to sign in
-
-An API can publish which provider issues its tokens (RFC 9728):
-
-```gb
-let api = bearer.ProtectedResource({
-    "resource": "https://example.com/mcp",
-    "authorizationServers": ["https://id.example.com"],
-    "scopes": ["orders:read"],
-});
-# Serve api.metadata() as JSON at api.metadataPath, with no token needed.
-# Refuse a request with 401 and this WWW-Authenticate header:
-let header = api.challenge(failure, ["orders:read"]);    # null when no token was sent
-```
-
-`resource` must be exactly the address clients use, and the same as the verifier's `audience`.
-
-### Protect an MCP server
-
-Geblang's `mcp` module publishes the metadata and sends the header itself. Give it `api.metadata()` and check the tokens:
-
-```gb
-server.httpHandler({
-    "allowedHosts": ["example.com"],
-    "resourceMetadata": api.metadata(),
-    "authenticate": func(string token, dict<string, any> request): any {
-        try {
-            return verifier.verify(token).subject;
-        } catch (errors.AuthError e) {
-            return null;
-        }
-    },
-});
-```
-
-## Authenticator app codes
-
-```gb
-import gebauth.otp as otp;
-
-string secret = otp.generateSecret();
-string address = otp.totpUri(secret, "Example", "ada@example.com");    # show as a QR code
-?int step = otp.verifyTotp(secret, code, now, afterStep: user.lastStep);
-```
-
-Null means the code is wrong. Otherwise save the step, so the code cannot be used again.
-Save it with a condition, such as `UPDATE ... WHERE last_step < ?`, and accept the code only if a row changed. Always limit failed attempts.
-
-## Errors
-
-Every refusal throws `gebauth.errors.AuthError` with a stable `code`, such as `state_mismatch` or
-`token_expired`. Wrong settings throw `ValueError`. Messages never contain secrets.
+Google, Microsoft, Apple, GitLab and GitHub follow their published documentation, but have not been tried with real accounts
+yet, and neither have physical security keys. Please [open an issue](https://github.com/dwgebler/geblang-auth/issues) if one
+misbehaves.
 
 ## Development
 
-`make` checks the code and runs the tests on both Geblang backends. `make interop` starts Keycloak in
-Docker and runs every flow against it. The WebAuthn fixtures in
-`tests/fixtures` are the W3C's official test vectors.
+`make` checks the code and runs the tests. `make interop` starts Keycloak in Docker and runs every flow against it. The
+[changelog](CHANGELOG.md) lists what changed.
