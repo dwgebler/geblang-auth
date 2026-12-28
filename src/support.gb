@@ -184,6 +184,18 @@ export func requireSecureUrl(string label, string value): string {
     return value;
 }
 
+/** The `resource` option (RFC 8707): the exact identifier of an API, or null. Not always a web address. */
+export func resourceOption(string label, dict<string, any> opts): ?string {
+    string value = stringOption(label, opts, "resource");
+    if (value.isEmpty()) {
+        return null;
+    }
+    if (!value.matchesRegex("^[A-Za-z][A-Za-z0-9+.-]*:[^\\s#]+$")) {
+        throw ValueError("${label}: resource must be an absolute URI without a fragment");
+    }
+    return value;
+}
+
 /** A callback parameter. Repeated parameters are refused, as RFC 6749 requires. */
 export func singleParam(dict<string, any> params, string name): ?string {
     let value = params[name] ?? null;

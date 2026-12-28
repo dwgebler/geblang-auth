@@ -1,3 +1,4 @@
+import mcp;
 import gebauth.transport as transport;
 import store;
 import json;
@@ -52,6 +53,11 @@ class Counting implements transport.Transport {
             json.stringify({"keys": [crypt.jwk(crypt.publicKey(this.key), {"kid": "k"})]})
         );
     }
+}
+
+/** Who is calling. */
+func whoami(mcp.Context ctx): string {
+    return ctx.auth as string;
 }
 
 class BearerTest extends base.AuthTest {
@@ -200,5 +206,151 @@ class BearerTest extends base.AuthTest {
             this.assertEquals("unknown_key", http.post(address, sign("made-up-${i}")).text());
         }
         this.assertEquals(1, asked.get("keys"));
+    }
+
+    @test
+    func metadataAddressFollowsRfc9728(): void {
+        string known = "/.well-known/oauth-protected-resource";
+        for (resource, expected in {
+            "https://api.example": ["https://api.example" + known, known],
+            "https://api.example/": ["https://api.example" + known, known],
+            "https://api.example/public/mcp": [
+                "https://api.example" + known + "/public/mcp",
+                known + "/public/mcp",
+            ],
+            "https://api.example:8443/mcp/": [
+                "https://api.example:8443" + known + "/mcp/",
+                known + "/mcp/",
+            ],
+            "https://api.example/mcp?t=1": [
+                "https://api.example" + known + "/mcp?t=1",
+                known + "/mcp",
+            ],
+            "https://api.example?a=/b": ["https://api.example" + known + "?a=/b", known],
+            "http://localhost:8080/mcp": ["http://localhost:8080" + known + "/mcp", known + "/mcp"],
+        }) {
+            let api = bearer.ProtectedResource({
+                "resource": resource,
+                "authorizationServers": ["https://id.example"],
+            });
+            this.assertEquals(expected, [api.metadataUrl, api.metadataPath]);
+            this.assertEquals(resource, api.metadata()["resource"]);
+        }
+    }
+
+    @test
+    func metadataListsOnlyWhatIsSet(): void {
+        this.assertEquals(
+            {
+                "resource": "https://api.example",
+                "authorization_servers": ["https://id.example"],
+                "bearer_methods_supported": ["header"],
+            },
+            bearer.ProtectedResource({"resource": "https://api.example", "authorizationServers": ["https://id.example"]}).metadata()
+        );
+        let full = bearer.ProtectedResource({
+            "resource": "https://api.example",
+            "authorizationServers": ["https://id.example"],
+            "scopes": ["read"],
+            "name": "Orders",
+            "documentation": "https://api.example/docs",
+        }).metadata();
+        this.assertEquals(["read"], full["scopes_supported"]);
+        this.assertEquals("Orders", full["resource_name"]);
+        this.assertEquals("https://api.example/docs", full["resource_documentation"]);
+    }
+
+    @test
+    func challengesLeadToTheMetadata(): void {
+        let api = bearer.ProtectedResource({
+            "resource": "https://api.example/mcp",
+            "authorizationServers": ["https://id.example"],
+        });
+        string link = "resource_metadata=\"https://api.example/.well-known/oauth-protected-resource/mcp\"";
+        this.assertEquals("Bearer " + link, api.challenge());
+        this.assertEquals("Bearer scope=\"read\", " + link, api.challenge(null, ["read"]));
+        this.assertEquals(
+            "Bearer error=\"insufficient_scope\", scope=\"read write\", " + link,
+            api.challenge(errors.AuthError("insufficient_scope", "x"), ["read", "write"])
+        );
+        this.assertEquals("Bearer scope=\"ab\"", bearer.challenge(null, ["a\"\\\r\nb"]));
+    }
+
+    @test
+    func protectedResourceRefusesBadSettings(): void {
+        for (bad in ["http://api.example", "/mcp", "https://api.example/#x", "https://u@api.example", "https://api.example/a b", "https://api.example/\"x"]) {
+            this.assertThrowsOf(
+                func(): any {
+                    return bearer.ProtectedResource({
+                        "resource": bad,
+                        "authorizationServers": ["https://id.example"],
+                    });
+                },
+                "ValueError",
+                "resource"
+            );
+        }
+        for (servers in [[], ["http://id.example"], ["id.example"]]) {
+            this.assertThrowsOf(
+                func(): any {
+                    return bearer.ProtectedResource({
+                        "resource": "https://api.example",
+                        "authorizationServers": servers,
+                    });
+                },
+                "ValueError",
+                "authorizationServers"
+            );
+        }
+    }
+
+    @test
+    func protectsAnMcpServer(): void {
+        let idp = mock.MockProvider();
+        string address = "https://api.example/mcp";
+        let api = bearer.ProtectedResource({
+            "resource": address,
+            "authorizationServers": [idp.issuer],
+        });
+        let verifier = bearer.JwtVerifier({
+            "issuer": idp.issuer,
+            "audience": address,
+            "jwksUri": idp.issuer + "/jwks",
+            "transport": idp,
+            "clock": idp.clock(),
+        });
+        let server = mcp.server({"name": "test"}).tool(whoami);
+        let listener = http.listen(
+            "127.0.0.1:0",
+            server.httpHandler({
+                "resourceMetadata": api.metadata(),
+                "authenticate": func(string token, dict<string, any> request): any {
+                    try {
+                        return verifier.verify(token).subject;
+                    } catch (errors.AuthError e) {
+                        return null;
+                    }
+                },
+            })
+        );
+        defer http.close(listener);
+        string base = "http://" + http.serverAddr(listener);
+        let refused = http.post(base + "/mcp", "{}");
+        this.assertEquals(401, refused.status());
+        this.assertContains(refused.header("WWW-Authenticate") as string, "resource_metadata=");
+        this.assertEquals(api.metadata(), http.get(base + api.metadataPath).json());
+
+        let claims = {"iss": idp.issuer, "aud": address, "sub": "user-1", "exp": idp.now + 60};
+        let client = mcp.connect({
+            "url": base + "/mcp",
+            "token": idp.sign(claims, {"typ": "at+jwt"}),
+        });
+        this.assertEquals("user-1", client.callTool("whoami")["content"][0]["text"]);
+        claims["aud"] = "https://other.example";
+        string wrong = idp.sign(claims, {"typ": "at+jwt"});
+        this.assertEquals(
+            401,
+            http.post(base + "/mcp", "{}", {"Authorization": "Bearer " + wrong}).status()
+        );
     }
 }

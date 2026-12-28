@@ -61,17 +61,119 @@ export func tokenFrom(?string authorization): ?string {
     return token.isEmpty() || token.contains(" ") ? null : token;
 }
 
-/** The `WWW-Authenticate` value for a refused request (RFC 6750). Send it with 403 for `insufficient_scope`, else 401. */
-export func challenge(?errors.AuthError failure = null, list<string> scopes = []): string {
-    if (failure == null) {
-        return "Bearer";
+/* A quoted header value, without the characters that could end it early. */
+func quoted(string value): string {
+    return "\"" + value.replaceRegex("[^\\x20-\\x7e]|[\"\\\\]", "") + "\"";
+}
+
+/**
+ * The `WWW-Authenticate` value for a refused request (RFC 6750). Send it
+ * with 403 for `insufficient_scope`, else 401. `scopes` are those the
+ * request needs, and `metadata` the address of a `ProtectedResource`.
+ */
+export func challenge(?errors.AuthError failure = null, list<string> scopes = [], string metadata = ""): string {
+    list<string> parts = [];
+    if (failure != null) {
+        parts.push(
+            "error=" + quoted(failure.code == "insufficient_scope" ? "insufficient_scope" : "invalid_token")
+        );
     }
-    string code = failure.code == "insufficient_scope" ? "insufficient_scope" : "invalid_token";
-    string out = "Bearer error=\"${code}\"";
     if (!scopes.isEmpty()) {
-        out = out + ", scope=\"" + scopes.join(" ").replace("\\", "").replace("\"", "") + "\"";
+        parts.push("scope=" + quoted(scopes.join(" ")));
     }
-    return out;
+    if (!metadata.isEmpty()) {
+        parts.push("resource_metadata=" + quoted(metadata));
+    }
+    return parts.isEmpty() ? "Bearer" : "Bearer " + parts.join(", ");
+}
+
+/**
+ * Tells clients where to sign in for this API (RFC 9728). Serve
+ * `metadata()` as JSON at `metadataPath`, without asking for a token, and
+ * answer refused requests with `challenge`. For an MCP server, pass
+ * `metadata()` to the `mcp` module's `resourceMetadata` instead.
+ *
+ * `resource` is the address clients use for the API. They compare it
+ * exactly, so write it as they do, and use it as the verifier's `audience`.
+ */
+export class ProtectedResource {
+    string resource;
+    list<string> authorizationServers;
+    list<string> scopes;
+    string name;
+    string documentation;
+    /** Where clients look for the metadata, and its path for your router. */
+    string metadataUrl;
+    string metadataPath;
+
+    func ProtectedResource(dict<string, any> opts) {
+        support.checkOptions("ProtectedResource", opts, [
+            "resource",
+            "authorizationServers",
+            "scopes",
+            "name",
+            "documentation",
+        ]);
+        this.resource = support.requireSecureUrl(
+            "ProtectedResource: resource",
+            support.requiredOption("ProtectedResource", opts, "resource")
+        );
+        if (!this.resource.matchesRegex("^[a-zA-Z]+://[^/?#@\\s\"\\\\]+([/?][!$-\\[\\]-~]*)?$")) {
+            throw ValueError("ProtectedResource: resource must be a plain URL without a fragment or user name");
+        }
+        this.authorizationServers = support.stringsOption(
+            "ProtectedResource",
+            opts,
+            "authorizationServers",
+            []
+        );
+        if (this.authorizationServers.isEmpty()) {
+            throw ValueError("ProtectedResource: authorizationServers must name at least one issuer");
+        }
+        for (issuer in this.authorizationServers) {
+            support.requireSecureUrl("ProtectedResource: authorizationServers", issuer);
+        }
+        this.scopes = support.stringsOption("ProtectedResource", opts, "scopes", []);
+        this.name = support.stringOption("ProtectedResource", opts, "name");
+        this.documentation = support.stringOption("ProtectedResource", opts, "documentation");
+        if (!this.documentation.isEmpty()) {
+            support.requireSecureUrl("ProtectedResource: documentation", this.documentation);
+        }
+        /* The well-known part goes between the host and the path. */
+        int hostAt = this.resource.indexOf("://") + 3;
+        string rest = this.resource.substring(hostAt);
+        string host = rest.split("/")[0].split("?")[0];
+        string tail = rest.substring(host.length());
+        if (tail == "/" || tail.startsWith("/?")) {
+            tail = tail.substring(1);
+        }
+        string path = "/.well-known/oauth-protected-resource" + tail;
+        this.metadataUrl = this.resource.substring(0, hostAt) + host + path;
+        this.metadataPath = path.split("?")[0];
+    }
+
+    func metadata(): dict<string, any> {
+        dict<string, any> out = {
+            "resource": this.resource,
+            "authorization_servers": this.authorizationServers.copy(),
+            "bearer_methods_supported": ["header"],
+        };
+        if (!this.scopes.isEmpty()) {
+            out["scopes_supported"] = this.scopes.copy();
+        }
+        if (!this.name.isEmpty()) {
+            out["resource_name"] = this.name;
+        }
+        if (!this.documentation.isEmpty()) {
+            out["resource_documentation"] = this.documentation;
+        }
+        return out;
+    }
+
+    /** The `WWW-Authenticate` value for a refused request, leading clients to the metadata. */
+    func challenge(?errors.AuthError failure = null, list<string> scopes = []): string {
+        return challenge(failure, scopes, this.metadataUrl);
+    }
 }
 
 /** Checks access tokens. */

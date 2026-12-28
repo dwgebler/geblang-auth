@@ -365,4 +365,88 @@ class OAuth2Test extends base.AuthTest {
         this.assertEquals("Flow(redacted)", "${start.flow}");
         this.assertEquals("TokenSet(redacted)", "${tokens}");
     }
+
+    @test
+    func resourceIsSentWithEveryTokenRequest(): void {
+        let idp = mock.MockProvider();
+        string api = "https://api.example/mcp";
+        let c = client(idp, {"resource": api});
+        let start = c.begin();
+        this.assertEquals(api, mock.query(start.url)["resource"]);
+        let stored = oauth2.Flow(
+            json.parse(json.stringify(start.flow.toDict())) as dict<string, any>
+        );
+        c.finish(stored, {"state": stored.state, "code": "c"});
+        this.assertEquals(api, idp.last()["form"]["resource"]);
+        c.refresh("r");
+        this.assertEquals(api, idp.last()["form"]["resource"]);
+        c.clientCredentials();
+        this.assertEquals(api, idp.last()["form"]["resource"]);
+        idp.reply(idp.issuer + "/device", 200, {
+            "device_code": "d",
+            "user_code": "u",
+            "verification_uri": "https://id.example/d",
+            "expires_in": 600,
+        });
+        let device = c.beginDevice();
+        this.assertEquals(api, idp.last()["form"]["resource"]);
+        c.pollDevice(device);
+        this.assertEquals(api, idp.last()["form"]["resource"]);
+    }
+
+    @test
+    func oneCallCanNameAnotherResource(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp, {"resource": "https://api.example"});
+        string other = "api://other";
+        let start = c.begin({"resource": other});
+        this.assertEquals(other, mock.query(start.url)["resource"]);
+        c.finish(start.flow, {"state": start.flow.state, "code": "c"});
+        this.assertEquals(other, idp.last()["form"]["resource"]);
+        c.refresh("r", [], other);
+        this.assertEquals(other, idp.last()["form"]["resource"]);
+        c.clientCredentials([], {}, other);
+        this.assertEquals(other, idp.last()["form"]["resource"]);
+        idp.reply(idp.issuer + "/device", 200, {
+            "device_code": "d",
+            "user_code": "u",
+            "verification_uri": "https://id.example/d",
+            "expires_in": 600,
+        });
+        c.pollDevice(c.beginDevice([], other));
+        this.assertEquals(other, idp.last()["form"]["resource"]);
+    }
+
+    @test
+    func resourceIsOptionalAndChecked(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        let start = c.begin();
+        this.assertFalse(mock.query(start.url).contains("resource"));
+        c.finish(start.flow, {"state": start.flow.state, "code": "c"});
+        this.assertFalse((idp.last()["form"] as dict<string, any>).contains("resource"));
+        for (bad in ["/mcp", "api.example", "https://api.example/#x", "https://a b"]) {
+            this.assertThrowsOf(
+                func(): any { return client(idp, {"resource": bad}); },
+                "ValueError",
+                "resource"
+            );
+            this.assertThrowsOf(
+                func(): any { return c.begin({"resource": bad}); },
+                "ValueError",
+                "resource"
+            );
+            this.assertThrowsOf(
+                func(): any { return c.refresh("r", [], bad); },
+                "ValueError",
+                "resource"
+            );
+        }
+        /* It would reach the sign-in link but not the token request. */
+        this.assertThrowsOf(
+            func(): any { return c.begin({"params": {"resource": "https://api.example"}}); },
+            "ValueError",
+            "resource"
+        );
+    }
 }

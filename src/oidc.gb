@@ -125,7 +125,13 @@ export class Client {
 
     /** Starts a sign-in. Takes the options of `oauth2.Client.begin`, except `nonce`. */
     func begin(dict<string, any> opts = {}): oauth2.Authorization {
-        support.checkOptions("begin", opts, ["scopes", "redirectUri", "maxAge", "params"]);
+        support.checkOptions("begin", opts, [
+            "scopes",
+            "redirectUri",
+            "maxAge",
+            "resource",
+            "params",
+        ]);
         let withNonce = opts.copy();
         withNonce["nonce"] = support.randomToken();
         let scopes = support.stringsOption("begin", opts, "scopes", this.oauth.scopes);

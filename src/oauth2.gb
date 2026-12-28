@@ -17,6 +17,7 @@ const list<string> CLIENT_OPTIONS = [
     "assertionAudience",
     "redirectUri",
     "scopes",
+    "resource",
     "issuer",
     "requireIssuer",
     "authorizationEndpoint",
@@ -38,6 +39,7 @@ const list<string> RESERVED_PARAMS = [
     "client_secret",
     "redirect_uri",
     "scope",
+    "resource",
     "state",
     "nonce",
     "code_challenge",
@@ -95,6 +97,8 @@ export class Flow {
     list<string> scopes;
     ?string nonce;
     ?int maxAge;
+    /** The API the token is for. */
+    ?string resource;
     int expiresAt;
     /** Identifies the client that started this, so no other provider's client can finish it. */
     string client;
@@ -116,6 +120,7 @@ export class Flow {
         this.nonce = textField(data, "nonce");
         this.maxAge = support.wholeNumber(data["maxAge"] ?? null);
         this.scopes = support.stringsOption("Flow", data, "scopes", []);
+        this.resource = textField(data, "resource");
     }
 
     /** A JSON-safe form for session storage. `Flow(dict)` restores it. */
@@ -127,6 +132,7 @@ export class Flow {
             "scopes": this.scopes,
             "nonce": this.nonce,
             "maxAge": this.maxAge,
+            "resource": this.resource,
             "expiresAt": this.expiresAt,
             "client": this.client,
         };
@@ -157,8 +163,9 @@ export class DeviceAuthorization {
     int expiresAt;
     int intervalSeconds;
     list<string> scopes;
+    ?string resource;
 
-    func DeviceAuthorization(dict<string, any> raw, int now, list<string> scopes) {
+    func DeviceAuthorization(dict<string, any> raw, int now, list<string> scopes, ?string resource = null) {
         this.deviceCode = textField(raw, "device_code") ?? "";
         this.userCode = textField(raw, "user_code") ?? "";
         /* Google's older name for the same field. */
@@ -172,6 +179,7 @@ export class DeviceAuthorization {
         ?int interval = support.wholeNumber(raw["interval"] ?? null);
         this.intervalSeconds = interval == null || interval < 1 ? 5 : interval;
         this.scopes = scopes;
+        this.resource = resource;
     }
 }
 
@@ -205,6 +213,8 @@ export class Client {
     string clientId;
     string redirectUri;
     list<string> scopes;
+    /** The API that tokens are for (RFC 8707), unless a call names another. */
+    ?string resource;
     string issuer;
     bool requireIssuer;
     string authMethod;
@@ -228,6 +238,7 @@ export class Client {
             support.requireSecureUrl("oauth2.Client: redirectUri", this.redirectUri);
         }
         this.scopes = support.stringsOption("oauth2.Client", opts, "scopes", []);
+        this.resource = support.resourceOption("oauth2.Client", opts);
         this.issuer = support.stringOption("oauth2.Client", opts, "issuer");
         this.requireIssuer = support.boolOption("oauth2.Client", opts, "requireIssuer", false);
         if (this.requireIssuer && this.issuer.isEmpty()) {
@@ -380,12 +391,23 @@ export class Client {
         return tokens;
     }
 
+    func _resource(string label, ?string given): ?string {
+        return given == null ? this.resource : support.resourceOption(label, {"resource": given});
+    }
+
     /**
-     * Starts a sign-in. Options: `scopes`, `redirectUri`, `nonce`, `maxAge`
-     * and `params`, a dict of extra authorization parameters such as `prompt`.
+     * Starts a sign-in. Options: `scopes`, `redirectUri`, `nonce`, `maxAge`,
+     * `resource`, the API the token is for, and `params`, a dict of extra authorization parameters such as `prompt`.
      */
     func begin(dict<string, any> opts = {}): Authorization {
-        support.checkOptions("begin", opts, ["scopes", "redirectUri", "nonce", "maxAge", "params"]);
+        support.checkOptions("begin", opts, [
+            "scopes",
+            "redirectUri",
+            "nonce",
+            "maxAge",
+            "resource",
+            "params",
+        ]);
         string target = support.stringOption("begin", opts, "redirectUri", this.redirectUri);
         support.requireSecureUrl("begin: redirectUri", target);
         list<string> scopes = support.stringsOption("begin", opts, "scopes", this.scopes);
@@ -396,6 +418,7 @@ export class Client {
             "scopes": scopes,
             "nonce": opts["nonce"] ?? null,
             "maxAge": (opts["maxAge"] ?? null) == null ? null : support.intOption("begin", opts, "maxAge", 0, 0),
+            "resource": support.resourceOption("begin", opts) ?? this.resource,
             "client": this._identity(),
             "expiresAt": this.now() + this.flowTtlSeconds,
         });
@@ -407,6 +430,7 @@ export class Client {
             "state": flow.state,
             "nonce": flow.nonce,
             "max_age": flow.maxAge,
+            "resource": flow.resource,
             "code_challenge": codeChallenge(flow.codeVerifier),
             "code_challenge_method": "S256",
         };
@@ -463,6 +487,7 @@ export class Client {
                 "code": code,
                 "redirect_uri": flow.redirectUri,
                 "code_verifier": flow.codeVerifier,
+                "resource": flow.resource,
             },
             flow.scopes
         );
@@ -471,14 +496,16 @@ export class Client {
     /**
      * Gets a new access token. When the provider does not rotate the
      * refresh token, the result carries the one passed in, so the caller
-     * can always store `refreshToken` from the result.
+     * can always store `refreshToken` from the result. Pass `resource` again
+     * if `begin` was given one of its own.
      */
-    func refresh(string refreshToken, list<string> scopes = []): TokenSet {
+    func refresh(string refreshToken, list<string> scopes = [], ?string resource = null): TokenSet {
         let tokens = this._tokens(
             {
                 "grant_type": "refresh_token",
                 "refresh_token": refreshToken,
                 "scope": scopes.isEmpty() ? null : scopes.join(" "),
+                "resource": this._resource("refresh", resource),
             },
             scopes
         );
@@ -489,13 +516,14 @@ export class Client {
     }
 
     /** Gets a token for this service itself, with no user involved. */
-    func clientCredentials(list<string> scopes = [], dict<string, any> params = {}): TokenSet {
+    func clientCredentials(list<string> scopes = [], dict<string, any> params = {}, ?string resource = null): TokenSet {
         if (this.authMethod == "none") {
             throw errors.AuthError("unsupported", "client credentials need a confidential client");
         }
         dict<string, any> fields = {
             "grant_type": "client_credentials",
             "scope": scopes.isEmpty() ? null : scopes.join(" "),
+            "resource": this._resource("clientCredentials", resource),
         };
         for (name, value in params) {
             if (fields.contains(name) || name.startsWith("client_")) {
@@ -507,14 +535,16 @@ export class Client {
     }
 
     /** Starts a sign-in for a device with no browser (RFC 8628). */
-    func beginDevice(list<string> scopes = []): DeviceAuthorization {
+    func beginDevice(list<string> scopes = [], ?string resource = null): DeviceAuthorization {
+        ?string target = this._resource("beginDevice", resource);
         list<string> wanted = scopes.isEmpty() ? this.scopes : scopes;
         let raw = this._post("deviceAuthorization", {
             /* Sent even with basic authentication: some providers require it. */
             "client_id": this.clientId,
             "scope": wanted.isEmpty() ? null : wanted.join(" "),
+            "resource": target,
         });
-        return DeviceAuthorization(raw, this.now(), wanted);
+        return DeviceAuthorization(raw, this.now(), wanted, target);
     }
 
     /**
@@ -531,6 +561,7 @@ export class Client {
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                     "device_code": device.deviceCode,
                     "client_id": this.clientId,
+                    "resource": device.resource,
                 },
                 device.scopes
             );

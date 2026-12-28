@@ -7,7 +7,7 @@ Authentication building blocks for Geblang, with no framework dependency.
 | `gebauth.oidc` | OpenID Connect sign-in, logout and ID token checks |
 | `gebauth.providers` | Google, Microsoft, Apple, GitLab and GitHub |
 | `gebauth.oauth2` | OAuth2 client: code flow with PKCE, client credentials, device flow, refresh, revocation, introspection |
-| `gebauth.bearer` | Checks access tokens sent to your API |
+| `gebauth.bearer` | Checks access tokens sent to your API, and tells clients where to sign in |
 | `gebauth.webauthn` | Passkeys and security keys |
 | `gebauth.otp` | Authenticator app codes (TOTP and HOTP) |
 | `gebauth.recovery` | Single-use recovery codes |
@@ -93,6 +93,44 @@ let verifier = bearer.JwtVerifier({
 });
 let access = verifier.verify(token);
 access.requireScopes(["orders:read"]);
+```
+
+A client that needs a token for one API names it with the `resource` option, such as
+`"resource": "https://api.example.com"`, and it is then sent with every sign-in and token request.
+
+### Tell clients where to sign in
+
+An API can publish which provider issues its tokens (RFC 9728):
+
+```gb
+let api = bearer.ProtectedResource({
+    "resource": "https://example.com/mcp",
+    "authorizationServers": ["https://id.example.com"],
+    "scopes": ["orders:read"],
+});
+# Serve api.metadata() as JSON at api.metadataPath, with no token needed.
+# Refuse a request with 401 and this WWW-Authenticate header:
+let header = api.challenge(failure, ["orders:read"]);    # null when no token was sent
+```
+
+`resource` must be exactly the address clients use, and the same as the verifier's `audience`.
+
+### Protect an MCP server
+
+Geblang's `mcp` module publishes the metadata and sends the header itself. Give it `api.metadata()` and check the tokens:
+
+```gb
+server.httpHandler({
+    "allowedHosts": ["example.com"],
+    "resourceMetadata": api.metadata(),
+    "authenticate": func(string token, dict<string, any> request): any {
+        try {
+            return verifier.verify(token).subject;
+        } catch (errors.AuthError e) {
+            return null;
+        }
+    },
+});
 ```
 
 ## Authenticator app codes

@@ -351,6 +351,9 @@ step("Keycloak enforces our PKCE verifier", func(): void {
     refused("provider_error", func(): any { return client.finish(oauth2.Flow(data), answer); });
 });
 
+step("a sign-in that names its API", func(): void {
+    login(connect("web", {"resource": "https://api.example/mcp"}));
+});
 step("client secret sent by post", func(): void {
     login(connect("web", {"authMethod": "post"}));
 });
