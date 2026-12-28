@@ -1,0 +1,89 @@
+module gebauth.transport;
+import http;
+import gebauth.errors as errors;
+import gebauth.support as support;
+
+/** What a provider sent back. */
+export class HttpReply {
+    int status;
+    string body;
+
+    func HttpReply(int status, string body) {
+        this.status = status;
+        this.body = body;
+    }
+
+    func isOk(): bool {
+        return this.status >= 200 && this.status < 300;
+    }
+
+    /** The body as a JSON object, or null when it is anything else. */
+    func object(): ?dict<string, any> {
+        return support.parseObject(this.body);
+    }
+}
+
+/**
+ * Carries every outbound request. Implement it to add proxies, metrics or
+ * retries, or to answer from memory in tests. An implementation must not
+ * follow redirects: that could hand credentials to another host.
+ */
+export interface Transport {
+    func send(string method, string address, dict<string, string> headers, string body): HttpReply;
+}
+
+/** The default transport: no redirects, short timeouts and a small size limit. */
+export class HttpTransport implements Transport {
+    any client;
+
+    func HttpTransport(dict<string, any> opts = {}) {
+        support.checkOptions("HttpTransport", opts, [
+            "timeoutMs",
+            "maxResponseBytes",
+            "blockPrivateNetworks",
+        ]);
+        this.client = http.newClient({
+            "timeoutMs": support.intOption("HttpTransport", opts, "timeoutMs", 10000, 1),
+            "maxResponseBytes": support.intOption(
+                "HttpTransport",
+                opts,
+                "maxResponseBytes",
+                1048576,
+                1
+            ),
+            "blockPrivateNetworks": support.boolOption(
+                "HttpTransport",
+                opts,
+                "blockPrivateNetworks",
+                false
+            ),
+            "followRedirects": false,
+        });
+    }
+
+    func send(string method, string address, dict<string, string> headers, string body): HttpReply {
+        try {
+            let reply = this.client.request({
+                "method": method,
+                "url": address,
+                "headers": headers,
+                "body": body,
+            });
+            return HttpReply(reply.status(), reply.text());
+        } catch (IOError e) {
+            throw errors.AuthError("network_error", "could not reach the provider");
+        }
+    }
+}
+
+/** The `transport` option, or a default HttpTransport. */
+export func transportOption(string label, dict<string, any> opts): Transport {
+    let value = opts["transport"] ?? null;
+    if (value == null) {
+        return HttpTransport();
+    }
+    if (!(value instanceof Transport)) {
+        throw ValueError("${label}: transport must implement gebauth.transport.Transport");
+    }
+    return value as Transport;
+}

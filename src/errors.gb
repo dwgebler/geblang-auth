@@ -1,0 +1,32 @@
+module gebauth.errors;
+
+/**
+ * Every failure this package reports. `code` is stable and safe to branch
+ * on, log or count. Messages never contain tokens, secrets or codes.
+ */
+export class AuthError extends RuntimeError {
+    string code;
+
+    func AuthError(string code, string message) {
+        parent(message);
+        this.code = code;
+    }
+}
+
+/**
+ * The provider answered with an OAuth2 error. `providerCode` is its error
+ * code, such as "invalid_grant". `description` is the provider's own text:
+ * treat it as untrusted and escape it before showing it.
+ */
+export class ProviderError extends AuthError {
+    string providerCode;
+    string description;
+    int status;
+
+    func ProviderError(string providerCode, string description, int status) {
+        parent("provider_error", "the provider refused the request");
+        this.providerCode = providerCode;
+        this.description = description;
+        this.status = status;
+    }
+}

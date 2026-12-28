@@ -1,0 +1,110 @@
+module gebauth.jwks;
+import async.sync as sync;
+import gebauth.errors as errors;
+import gebauth.jwt as jwt;
+import gebauth.support as support;
+import gebauth.transport as transport;
+
+/**
+ * A provider's signing keys, fetched on demand and cached. Safe to share
+ * between requests. When a token names a key we do not have, the set is
+ * refetched, but at most once per cooldown so that bad tokens cannot be
+ * used to flood the provider.
+ */
+export class KeySet {
+    string address;
+    transport.Transport carrier;
+    callable clock;
+    int ttlSeconds;
+    int cooldownSeconds;
+    ?dict<string, any> _keys;
+    int _fetchedAt;
+    int _triedAt;
+    sync.Mutex _lock;
+
+    func KeySet(string address, dict<string, any> opts = {}) {
+        support.checkOptions("KeySet", opts, [
+            "transport",
+            "clock",
+            "ttlSeconds",
+            "cooldownSeconds",
+        ]);
+        this.address = support.requireSecureUrl("KeySet: address", address);
+        this.carrier = transport.transportOption("KeySet", opts);
+        this.clock = support.clockOption("KeySet", opts);
+        this.ttlSeconds = support.intOption("KeySet", opts, "ttlSeconds", 3600, 1);
+        this.cooldownSeconds = support.intOption("KeySet", opts, "cooldownSeconds", 30, 1);
+        this._keys = null;
+        this._fetchedAt = 0;
+        this._triedAt = 0;
+        this._lock = sync.Mutex();
+    }
+
+    func _fetch(int now): void {
+        this._triedAt = now;
+        let reply = this.carrier.send("GET", this.address, {"Accept": "application/json"}, "");
+        let document = reply.isOk() ? reply.object() : null;
+        if (document == null || !((document["keys"] ?? null) instanceof list)) {
+            throw errors.AuthError("keys_unavailable", "the provider's signing keys could not be read");
+        }
+        this._keys = document;
+        this._fetchedAt = now;
+    }
+
+    /** The keys that fit a token header, refetching once if there are none or `refresh` is set. */
+    func candidates(dict<string, any> head, bool refresh = false): list<dict<string, any>> {
+        int now = (this.clock)() as int;
+        this._lock.lock();
+        defer this._lock.unlock();
+        bool cooling = this._triedAt > 0 && now - this._triedAt < this.cooldownSeconds;
+        if (this._keys == null || now - this._fetchedAt >= this.ttlSeconds) {
+            if (!cooling) {
+                try {
+                    this._fetch(now);
+                } catch (errors.AuthError e) {
+                    /* A provider outage must not end every login while we still hold keys. */
+                    if (this._keys == null || now - this._fetchedAt >= this.ttlSeconds * 24) {
+                        throw e;
+                    }
+                }
+                cooling = true;
+            }
+        }
+        if (this._keys == null || now - this._fetchedAt >= this.ttlSeconds * 24) {
+            throw errors.AuthError("keys_unavailable", "the provider's signing keys could not be read");
+        }
+        let found = jwt.candidates(this._keys as dict<string, any>, head);
+        if ((refresh || found.isEmpty()) && !cooling) {
+            this._fetch(now);
+            found = jwt.candidates(this._keys as dict<string, any>, head);
+        }
+        return found;
+    }
+
+    /** Verifies a token against this set. `checks` takes the jwtVerifyDetailed options. */
+    func verify(string token, dict<string, any> checks): dict<string, any> {
+        let head = jwt.header(token);
+        string alg = head["alg"] as string;
+        if (!jwt.PUBLIC_KEY_ALGS.contains(alg)) {
+            throw errors.AuthError("algorithm_not_allowed", "the token's signature algorithm is not accepted");
+        }
+        ?errors.AuthError last = null;
+        /* A second pass covers a provider that rotates keys without naming them. */
+        for (refresh in [false, true]) {
+            for (key in this.candidates(head, refresh)) {
+                try {
+                    return jwt.verifyWith(token, key, alg, checks);
+                } catch (errors.AuthError e) {
+                    if (e.code != "bad_signature") {
+                        throw e;
+                    }
+                    last = e;
+                }
+            }
+        }
+        if (last != null) {
+            throw last;
+        }
+        throw errors.AuthError("unknown_key", "no signing key matches the token");
+    }
+}

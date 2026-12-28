@@ -1,0 +1,414 @@
+import bytes;
+import crypt;
+import json;
+import gebauth.tests.authenticator as device;
+import gebauth.tests.base as base;
+import gebauth.webauthn as webauthn;
+import gebauth.webauthn.browser as browser;
+import gebauth.webauthn.cbor as cbor;
+
+const int NOW = 1800000000;
+
+func site(dict<string, any> extra = {}): webauthn.RelyingParty {
+    dict<string, any> opts = {
+        "id": "example.com",
+        "name": "Example",
+        "origins": ["https://example.com", "https://login.example.com"],
+        "clock": func(): int { return NOW; },
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return webauthn.RelyingParty(opts);
+}
+
+func enrol(webauthn.RelyingParty rp, device.Authenticator key): webauthn.Credential {
+    let start = rp.beginRegistration("user-1", "ada");
+    return rp.finishRegistration(start.flow, key.create(start.options));
+}
+
+class WebAuthnTest extends base.AuthTest {
+    @test
+    func registersAndSignsInWithEveryDefaultAlgorithm(): void {
+        for (alg in ["ES256", "EdDSA", "RS256"]) {
+            let rp = site();
+            let key = device.Authenticator(alg);
+            let start = rp.beginRegistration("user-1", "ada");
+            /* Both the flow and the credential survive being stored as JSON. */
+            let flow = webauthn.Flow(
+                json.parse(json.stringify(start.flow.toDict())) as dict<string, any>
+            );
+            let made = rp.finishRegistration(flow, key.create(start.options));
+            let stored = webauthn.Credential(
+                json.parse(json.stringify(made.toDict())) as dict<string, any>
+            );
+            this.assertEquals(["internal", "hybrid"], stored.transports);
+            this.assertTrue(stored.backedUp);
+            this.assertFalse(stored.attestationTrusted);
+            for (known in [[], [stored]]) {
+                let login = rp.beginAuthentication(known as list<webauthn.Credential>);
+                let answer = key.get(login.options);
+                this.assertEquals(stored.id, webauthn.credentialId(answer));
+                let done = rp.finishAuthentication(login.flow, answer, stored);
+                this.assertTrue(done.userVerified);
+                this.assertFalse(done.signCountRegressed);
+            }
+        }
+    }
+
+    @test
+    func optionsHaveTheShapeBrowsersExpect(): void {
+        let rp = site();
+        let old = enrol(rp, device.Authenticator());
+        let options = rp.beginRegistration("user-1", "ada", "Ada", [old]).options;
+        this.assertEquals({"id": "example.com", "name": "Example"}, options["rp"]);
+        this.assertEquals({"id": "dXNlci0x", "name": "ada", "displayName": "Ada"}, options["user"]);
+        this.assertEquals([-8, -7, -257], [p["alg"] for p in options["pubKeyCredParams"]]);
+        this.assertEquals(old.id, options["excludeCredentials"][0]["id"]);
+        this.assertEquals(43, (options["challenge"] as string).length());
+        this.assertNotEquals(
+            options["challenge"],
+            rp.beginRegistration("user-1", "ada").options["challenge"]
+        );
+        this.assertEquals([], rp.beginAuthentication().options["allowCredentials"]);
+    }
+
+    @test
+    func registrationRefusesEachBrokenRule(): void {
+        let rp = site();
+        let run = func(callable change): callable {
+            return func(): any {
+                let key = device.Authenticator();
+                change(key);
+                return enrol(rp, key);
+            };
+        };
+        this.refuses("wrong_ceremony", run(func(device.Authenticator k): void {
+            k.client = {"type": "webauthn.get"};
+        }));
+        this.refuses("challenge_mismatch", run(func(device.Authenticator k): void {
+            k.client = {"challenge": "AAAA"};
+        }));
+        this.refuses("origin_mismatch", run(func(device.Authenticator k): void {
+            k.origin = "https://example.com.evil.example";
+        }));
+        this.refuses("origin_mismatch", run(func(device.Authenticator k): void {
+            k.origin = "https://other.example.com";
+        }));
+        this.refuses("origin_mismatch", run(func(device.Authenticator k): void {
+            k.client = {"crossOrigin": true};
+        }));
+        this.refuses("origin_mismatch", run(func(device.Authenticator k): void {
+            k.client = {"topOrigin": "https://evil.example"};
+        }));
+        this.refuses("rp_mismatch", run(func(device.Authenticator k): void {
+            k.rpId = "evil.example";
+        }));
+        this.refuses("user_not_present", run(func(device.Authenticator k): void {
+            k.flags = 0x04;
+        }));
+        this.refuses("malformed_response", run(func(device.Authenticator k): void {
+            k.flags = 0x11;
+        }));
+        this.refuses("malformed_response", run(func(device.Authenticator k): void {
+            k.extra = bytes.fromHex("00");
+        }));
+    }
+
+    @test
+    func registrationChecksKeysAndIds(): void {
+        let rp = site({"algorithms": [-7]});
+        this.refuses(
+            "invalid_key",
+            func(): any { return enrol(rp, device.Authenticator("EdDSA")); }
+        );
+        let start = rp.beginRegistration("user-1", "ada");
+        let answer = device.Authenticator().create(start.options);
+        answer["id"] = "AAAA";
+        answer["rawId"] = "AAAA";
+        this.refuses(
+            "malformed_response",
+            func(): any { return rp.finishRegistration(start.flow, answer); }
+        );
+        for (bad in [{}, {"rawId": "AAAA"}, {"id": "AAAA", "rawId": "AAAA", "type": "public-key"}, {"id": "", "rawId": "", "type": "public-key", "response": {}}]) {
+            this.refuses(
+                "malformed_response",
+                func(): any { return rp.finishRegistration(start.flow, bad as dict<string, any>); }
+            );
+        }
+    }
+
+    @test
+    func userVerificationCanBeRequired(): void {
+        let rp = site({"userVerification": "required"});
+        let key = device.Authenticator();
+        let stored = enrol(rp, key);
+        key.flags = 0x19;
+        this.refuses("user_not_verified", func(): any { return enrol(rp, key); });
+        let login = rp.beginAuthentication([stored]);
+        this.refuses(
+            "user_not_verified",
+            func(): any {
+                return rp.finishAuthentication(login.flow, key.get(login.options), stored);
+            }
+        );
+        let relaxed = site();
+        let again = relaxed.beginAuthentication([stored]);
+        this.assertFalse(
+            relaxed.finishAuthentication(again.flow, key.get(again.options), stored).userVerified
+        );
+    }
+
+    @test
+    func signInRefusesEachBrokenRule(): void {
+        let rp = site();
+        let key = device.Authenticator();
+        let stored = enrol(rp, key);
+        let run = func(callable change): callable {
+            return func(): any {
+                let login = rp.beginAuthentication([stored]);
+                let copy = device.Authenticator();
+                copy.key = key.key;
+                copy.id = key.id;
+                copy.userHandle = key.userHandle;
+                change(copy);
+                return rp.finishAuthentication(login.flow, copy.get(login.options), stored);
+            };
+        };
+        run(func(device.Authenticator k): void {})();
+        this.refuses("wrong_ceremony", run(func(device.Authenticator k): void {
+            k.client = {"type": "webauthn.create"};
+        }));
+        this.refuses("challenge_mismatch", run(func(device.Authenticator k): void {
+            k.client = {"challenge": "AAAA"};
+        }));
+        this.refuses("origin_mismatch", run(func(device.Authenticator k): void {
+            k.origin = "http://example.com";
+        }));
+        this.refuses("rp_mismatch", run(func(device.Authenticator k): void {
+            k.rpId = "evil.example";
+        }));
+        this.refuses("user_not_present", run(func(device.Authenticator k): void {
+            k.flags = 0x1C;
+        }));
+        this.refuses("credential_mismatch", run(func(device.Authenticator k): void {
+            k.flags = 0x05;
+        }));
+        this.refuses("credential_mismatch", run(func(device.Authenticator k): void {
+            k.id = bytes.fromHex("00");
+        }));
+        this.refuses("user_mismatch", run(func(device.Authenticator k): void {
+            k.userHandle = "b3RoZXI";
+        }));
+        this.refuses("bad_signature", run(func(device.Authenticator k): void {
+            k.key = crypt.generateEcKey();
+        }));
+    }
+
+    @test
+    func signInIsTiedToTheRequestedUserAndCredentials(): void {
+        let rp = site();
+        let first = device.Authenticator();
+        let second = device.Authenticator();
+        let one = enrol(rp, first);
+        let two = enrol(rp, second);
+        /* A real passkey of the same user, but not one that was asked for. */
+        let login = rp.beginAuthentication([one]);
+        this.refuses(
+            "credential_mismatch",
+            func(): any {
+                return rp.finishAuthentication(login.flow, second.get(login.options), two);
+            }
+        );
+        /* The app looked up a record that belongs to someone else, and the device sent no handle. */
+        let moved = one.toDict();
+        moved["userHandle"] = "b3RoZXI";
+        let answer = first.get(login.options);
+        answer["response"]["userHandle"] = null;
+        this.refuses("user_mismatch", func(): any {
+            return rp.finishAuthentication(login.flow, answer, webauthn.Credential(moved));
+        });
+    }
+
+    @test
+    func aSignatureCoversTheWholeAnswer(): void {
+        let rp = site();
+        let key = device.Authenticator();
+        let stored = enrol(rp, key);
+        let login = rp.beginAuthentication([stored]);
+        let answer = key.get(login.options);
+        key.signCount = 9;
+        answer["response"]["authenticatorData"] = device.b64(key.authData(false));
+        this.refuses(
+            "bad_signature",
+            func(): any { return rp.finishAuthentication(login.flow, answer, stored); }
+        );
+        answer["response"]["signature"] = "";
+        this.refuses(
+            "bad_signature",
+            func(): any { return rp.finishAuthentication(login.flow, answer, stored); }
+        );
+    }
+
+    @test
+    func usernamelessSignInNeedsTheUserHandle(): void {
+        let rp = site();
+        let key = device.Authenticator();
+        let stored = enrol(rp, key);
+        let login = rp.beginAuthentication();
+        let answer = key.get(login.options);
+        answer["response"]["userHandle"] = null;
+        this.refuses(
+            "user_mismatch",
+            func(): any { return rp.finishAuthentication(login.flow, answer, stored); }
+        );
+        let known = rp.beginAuthentication([stored]);
+        let second = key.get(known.options);
+        second["response"]["userHandle"] = null;
+        rp.finishAuthentication(known.flow, second, stored);
+    }
+
+    @test
+    func signCounts(): void {
+        let rp = site();
+        let key = device.Authenticator();
+        key.signCount = 5;
+        let stored = enrol(rp, key);
+        let run = func(webauthn.RelyingParty where, int count): webauthn.Authentication {
+            key.signCount = count;
+            let login = where.beginAuthentication([stored]);
+            return where.finishAuthentication(login.flow, key.get(login.options), stored);
+        };
+        this.assertFalse(run(rp, 6).signCountRegressed);
+        this.assertEquals(6, run(rp, 6).credential.signCount);
+        for (count in [5, 4, 0]) {
+            this.assertTrue(run(rp, count).signCountRegressed);
+            this.assertEquals(5, run(rp, count).credential.signCount);
+            this.refuses(
+                "sign_count_regressed",
+                func(): any { return run(site({"rejectSignCountRegression": true}), count); }
+            );
+        }
+    }
+
+    @test
+    func flowsExpireAndCannotBeSwapped(): void {
+        let rp = site();
+        let key = device.Authenticator();
+        let stored = enrol(rp, key);
+        let start = rp.beginRegistration("user-1", "ada");
+        let login = rp.beginAuthentication([stored]);
+        this.refuses(
+            "invalid_flow",
+            func(): any { return rp.finishRegistration(login.flow, key.create(start.options)); }
+        );
+        this.refuses(
+            "invalid_flow",
+            func(): any {
+                return rp.finishAuthentication(start.flow, key.get(login.options), stored);
+            }
+        );
+        let late = site({"clock": func(): int { return NOW + 300; }});
+        this.refuses("flow_expired", func(): any {
+            return late.finishAuthentication(login.flow, key.get(login.options), stored);
+        });
+        this.refuses("invalid_flow", func(): any { return webauthn.Flow({}); });
+    }
+
+    @test
+    func framesAreAllowedOnlyFromListedSites(): void {
+        let rp = site({"topOrigins": ["https://partner.example"]});
+        let key = device.Authenticator();
+        key.client = {"crossOrigin": true, "topOrigin": "https://partner.example"};
+        enrol(rp, key);
+        key.client = {"crossOrigin": true, "topOrigin": "https://evil.example"};
+        this.refuses("origin_mismatch", func(): any { return enrol(rp, key); });
+    }
+
+    @test
+    func unsafeSettingsAreRefused(): void {
+        let bad = [
+            {"origins": []},
+            {"origins": ["https://example.com/"]},
+            {"origins": ["https://Example.com"]},
+            {"origins": ["http://example.com"]},
+            {"origins": ["https://evilexample.com"]},
+            {"id": "https://example.com"},
+            {"userVerification": "maybe"},
+            {"algorithms": [-65535]},
+            {"requireTrustedAttestation": true},
+            {"orgins": []},
+        ];
+        for (opts in bad) {
+            this.assertThrowsOf(
+                func(): any { return site(opts as dict<string, any>); },
+                "ValueError"
+            );
+        }
+        site({"id": "localhost", "origins": ["http://localhost:8080"]});
+    }
+
+    @test
+    func cborIsStrict(): void {
+        let good = cbor.decodeMap(bytes.fromHex("a401182a2043010203616180617af5"));
+        this.assertEquals(42, good[1]);
+        this.assertEquals("010203", (good[-1] as bytes).toHex());
+        this.assertEquals([], good["a"]);
+        this.assertEquals(true, good["z"]);
+        let bad = [
+            "",
+            "01",
+            "a1",
+            "a101",
+            "a10102ff",
+            "a201020103",
+            "bf0102ff",
+            "a1c001",
+            "a101f90000",
+            "a1015f4101ff",
+            "a1409f",
+            "a1019bffffffffffffffff",
+            "a1015bffffffffffffffff",
+            "a10161ff",
+            "a101" + "81".repeat(20) + "01",
+        ];
+        for (text in bad) {
+            this.refuses(
+                "malformed_response",
+                func(): any { return cbor.decodeMap(bytes.fromHex(text)); }
+            );
+        }
+    }
+
+    @test
+    func randomDamageNeverEscapesAsAnotherError(): void {
+        let rp = site({"attestation": "direct"});
+        let start = rp.beginRegistration("user-1", "ada");
+        let answer = device.Authenticator().create(start.options);
+        let original = bytes.fromBase64Url(answer["response"]["attestationObject"] as string).toList();
+        for (i in 0..<original.length()) {
+            let damaged = original.copy();
+            damaged[i] = ((damaged[i] as int) + 1 + i * 7 % 250) % 256;
+            answer["response"]["attestationObject"] = device.b64(bytes.fromList(damaged));
+            try {
+                rp.finishRegistration(start.flow, answer);
+            } catch (RuntimeError e) {
+                this.assertEquals("AuthError", "${typeof(e)}");
+            }
+            answer["response"]["attestationObject"] = device.b64(
+                bytes.fromList(original.slice(0, i))
+            );
+            this.refuses(
+                "malformed_response",
+                func(): any { return rp.finishRegistration(start.flow, answer); }
+            );
+        }
+    }
+
+    @test
+    func theBrowserHelperExportsItsFunctions(): void {
+        for (name in ["register", "signIn", "supported"]) {
+            this.assertTrue(browser.SCRIPT.contains("export") && browser.SCRIPT.contains(name));
+        }
+    }
+}

@@ -1,0 +1,191 @@
+module gebauth.providers;
+import crypt;
+import json;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import gebauth.support as support;
+
+/*
+ * Ready-made settings for common providers. Each takes the options of
+ * `oidc.discover` or `oauth2.Client`: at least `clientId`, `clientSecret`
+ * and `redirectUri`. All but `github` make a discovery request.
+ */
+
+export func google(dict<string, any> opts): oidc.Client {
+    return oidc.discover("https://accounts.google.com", opts);
+}
+
+/** GitLab.com, or your own server through `baseUrl`. */
+export func gitlab(dict<string, any> opts): oidc.Client {
+    string base = support.stringOption("gitlab", opts, "baseUrl", "https://gitlab.com");
+    return oidc.discover(base, opts.omit(["baseUrl"]));
+}
+
+/**
+ * Microsoft Entra ID. `tenant` is your directory's id for a single
+ * organisation, or "common", "organizations" or "consumers" for several.
+ * With a shared tenant any organisation can sign in unless you list the
+ * accepted ones in `allowedTenants`.
+ */
+export func microsoft(string tenant, dict<string, any> opts): oidc.Client {
+    string base = "https://login.microsoftonline.com/${tenant}/v2.0";
+    if (tenant.isUuid()) {
+        return oidc.discover(base, opts);
+    }
+    if (!["common", "organizations", "consumers"].contains(tenant)) {
+        throw ValueError("microsoft: tenant must be a directory id, common, organizations or consumers");
+    }
+    let shared = opts.copy();
+    /* The consumers endpoint names its one fixed tenant; the others publish a template. */
+    if (tenant == "consumers") {
+        return oidc.discover(
+            "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+            shared
+        );
+    }
+    shared["issuerTemplate"] = "https://login.microsoftonline.com/{tenantid}/v2.0";
+    return oidc.discover(base, shared);
+}
+
+/**
+ * Sign in with Apple. Takes `teamId`, `keyId` and `privateKey` (the .p8
+ * file's text) in place of a client secret. Apple returns the user by a
+ * cross-site form POST, so the flow must be stored under a cookie set
+ * with SameSite=None. It sends the user's name only on the first sign-in,
+ * in the callback's `user` field: see `appleName`.
+ */
+export func apple(dict<string, any> opts): oidc.Client {
+    string teamId = support.requiredOption("apple", opts, "teamId");
+    string keyId = support.requiredOption("apple", opts, "keyId");
+    string privateKey = support.requiredOption("apple", opts, "privateKey");
+    string clientId = support.requiredOption("apple", opts, "clientId");
+    let clock = support.clockOption("apple", opts);
+    let settings = opts.omit(["teamId", "keyId", "privateKey"]);
+    settings["clientSecret"] = func(): string {
+        int now = clock() as int;
+        return crypt.jwtSign(
+            {
+                "iss": teamId,
+                "iat": now,
+                "exp": now + 300,
+                "aud": "https://appleid.apple.com",
+                "sub": clientId,
+            },
+            privateKey,
+            {"alg": "ES256", "kid": keyId}
+        );
+    };
+    settings["authMethod"] = "post";
+    /* Apple requires this whenever the name or email scope is requested. */
+    let params = support.dictOption("apple", opts, "params").copy();
+    params["response_mode"] = "form_post";
+    settings["params"] = params;
+    if (!settings.contains("scopes")) {
+        settings["scopes"] = ["openid", "name", "email"];
+    }
+    return oidc.discover("https://appleid.apple.com", settings);
+}
+
+/** The user's name from Apple's first callback, or null. Not signed: treat it as user input. */
+export func appleName(dict<string, any> params): ?string {
+    let raw = params["user"] ?? null;
+    let user = raw instanceof string ? support.parseObject(raw as string) : null;
+    let name = user == null ? null : user["name"] ?? null;
+    if (!(name instanceof dict)) {
+        return null;
+    }
+    list<string> parts = [];
+    for (field in ["firstName", "lastName"]) {
+        let part = (name as dict<string, any>)[field] ?? null;
+        if (part instanceof string && !(part as string).trim().isEmpty()) {
+            parts.push((part as string).trim());
+        }
+    }
+    return parts.isEmpty() ? null : parts.join(" ");
+}
+
+/** GitHub sign-in. GitHub speaks OAuth2 only, so the identity comes from its API. */
+export class GitHub {
+    oauth2.Client oauth;
+
+    func GitHub(dict<string, any> opts) {
+        let settings = opts.copy();
+        settings["authorizationEndpoint"] = "https://github.com/login/oauth/authorize";
+        settings["tokenEndpoint"] = "https://github.com/login/oauth/access_token";
+        settings["deviceAuthorizationEndpoint"] = "https://github.com/login/device/code";
+        if (!settings.contains("scopes")) {
+            settings["scopes"] = ["read:user", "user:email"];
+        }
+        if (!settings.contains("authMethod")) {
+            settings["authMethod"] = "post";
+        }
+        this.oauth = oauth2.Client(settings);
+    }
+
+    func begin(dict<string, any> opts = {}): oauth2.Authorization {
+        return this.oauth.begin(opts);
+    }
+
+    /** Completes a sign-in. The claims use OIDC names, with GitHub's numeric id as the subject. */
+    func finish(oauth2.Flow flow, dict<string, any> params): oidc.Login {
+        let tokens = this.oauth.finish(flow, params);
+        let user = oidc.fetchObject(
+            this.oauth.carrier,
+            "https://api.github.com/user",
+            tokens.accessToken
+        );
+        ?int id = support.wholeNumber(user["id"] ?? null);
+        if (id == null) {
+            throw errors.AuthError("invalid_response", "the GitHub profile has no id");
+        }
+        dict<string, any> claims = {
+            "iss": "https://github.com",
+            "sub": "${id}",
+            "name": user["name"] ?? user["login"] ?? null,
+            "preferred_username": user["login"] ?? null,
+            "picture": user["avatar_url"] ?? null,
+        };
+        ?string email = this._primaryEmail(tokens.accessToken);
+        if (email != null) {
+            claims["email"] = email;
+            claims["email_verified"] = true;
+        }
+        return oidc.Login("https://github.com", "${id}", claims, tokens);
+    }
+
+    /* The profile's email is whatever the user typed, so only the verified primary one is used. */
+    func _primaryEmail(string accessToken): ?string {
+        let reply = this.oauth.carrier.send(
+            "GET",
+            "https://api.github.com/user/emails",
+            {
+                "Accept": "application/json",
+                "Authorization": "Bearer " + accessToken,
+            },
+            ""
+        );
+        if (!reply.isOk()) {
+            return null;
+        }
+        any entries = null;
+        try {
+            entries = json.parse(reply.body);
+        } catch (Error e) {
+            return null;
+        }
+        if (!(entries instanceof list)) {
+            return null;
+        }
+        for (entry in entries as list<any>) {
+            if (entry instanceof dict && (entry["primary"] ?? null) == true && (entry["verified"] ?? null) == true && (entry["email"] ?? null) instanceof string) {
+                return entry["email"] as string;
+            }
+        }
+        return null;
+    }
+}
+
+export func github(dict<string, any> opts): GitHub {
+    return GitHub(opts);
+}

@@ -1,0 +1,77 @@
+module gebauth.recovery;
+import crypt;
+import secrets;
+import gebauth.support as support;
+
+/* Single-use codes for a user who has lost their other sign-in methods. */
+
+/* No 0, 1, I, L, O or U, which are easily misread. */
+const string ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/** New codes. Show `codes` to the user once; store only `hashes`. */
+export class RecoveryCodes {
+    list<string> codes;
+    list<string> hashes;
+
+    func RecoveryCodes(list<string> codes, list<string> hashes) {
+        this.codes = codes;
+        this.hashes = hashes;
+    }
+}
+
+func requireKey(string key): void {
+    if (key.byteLength() < 32) {
+        throw ValueError("the recovery code key must be at least 32 bytes");
+    }
+}
+
+/** The stored form of a code. Bound to the user, so a stolen row cannot be moved to another account. */
+export func hashCode(string key, string userId, string code): string {
+    requireKey(key);
+    string plain = code.upper().replace("-", "").replace(" ", "");
+    return crypt.hmacSha256(key, "gebauth.recovery.v1:${userId.byteLength()}:${userId}:${plain}");
+}
+
+/**
+ * Generates codes such as `7KQ4M-X2RTC-9WHBN`, each with about 73 bits of
+ * randomness. `key` is an application secret kept outside the database.
+ */
+export func generate(string key, string userId, int count = 10): RecoveryCodes {
+    requireKey(key);
+    if (count < 1 || count > 100) {
+        throw ValueError("recovery.generate: count must be from 1 to 100");
+    }
+    list<string> codes = [];
+    list<string> hashes = [];
+    while (codes.length() < count) {
+        list<string> groups = [];
+        for (g in 1..3) {
+            string group = "";
+            for (c in 1..5) {
+                int at = secrets.randomInt(0, ALPHABET.length() - 1);
+                group = group + ALPHABET.substring(at, at + 1);
+            }
+            groups.push(group);
+        }
+        string code = groups.join("-");
+        codes.push(code);
+        hashes.push(hashCode(key, userId, code));
+    }
+    return RecoveryCodes(codes, hashes);
+}
+
+/**
+ * Finds the stored hash a code matches, or null. Delete that hash in the
+ * same transaction, and accept the code only if the delete removed a row:
+ * otherwise two simultaneous requests could both use it.
+ */
+export func find(string key, string userId, string code, list<string> hashes): ?string {
+    string wanted = hashCode(key, userId, code);
+    ?string found = null;
+    for (stored in hashes) {
+        if (support.same(stored, wanted)) {
+            found = stored;
+        }
+    }
+    return found;
+}

@@ -1,0 +1,94 @@
+module gebauth.webauthn.cose;
+import bytes;
+import crypt;
+import gebauth.errors as errors;
+import gebauth.webauthn.cbor as cbor;
+
+/** COSE algorithm numbers this package accepts, and their names in crypt. */
+export const dict<int, string> ALGORITHMS = {
+    -7: "ES256",
+    -8: "EdDSA",
+    -35: "ES384",
+    -36: "ES512",
+    -37: "PS256",
+    -38: "PS384",
+    -39: "PS512",
+    -257: "RS256",
+    -258: "RS384",
+    -259: "RS512",
+};
+
+const dict<int, string> CURVES = {1: "P-256", 2: "P-384", 3: "P-521"};
+const dict<string, string> CURVE_FOR = {"ES256": "P-256", "ES384": "P-384", "ES512": "P-521"};
+
+func bad(string why): errors.AuthError {
+    return errors.AuthError("invalid_key", "the credential's public key is not valid: ${why}");
+}
+
+func field(dict<any, any> key, int name): string {
+    let value = key[name] ?? null;
+    if (!(value instanceof bytes)) {
+        throw bad("a field is missing");
+    }
+    return bytes.toBase64Url(value as bytes);
+}
+
+/** A credential public key, checked and ready for crypt.verify. */
+export class PublicKey {
+    int cose;
+    string algorithm;
+    dict<string, any> jwk;
+
+    func PublicKey(dict<any, any> key) {
+        let number = key[3] ?? null;
+        string name = number instanceof int ? ALGORITHMS[number as int] ?? "" : "";
+        if (name.isEmpty()) {
+            throw bad("its algorithm is not supported");
+        }
+        this.cose = number as int;
+        this.algorithm = name;
+        let kind = key[1] ?? null;
+        if (name.startsWith("ES") && kind == 2) {
+            let curve = key[-1] ?? null;
+            if (!(curve instanceof int) || (CURVES[curve as int] ?? "") != CURVE_FOR[name]) {
+                throw bad("the curve does not fit the algorithm");
+            }
+            this.jwk = {
+                "kty": "EC",
+                "crv": CURVE_FOR[name],
+                "x": field(key, -2),
+                "y": field(key, -3),
+            };
+        } else if (name == "EdDSA" && kind == 1 && (key[-1] ?? null) == 6) {
+            this.jwk = {"kty": "OKP", "crv": "Ed25519", "x": field(key, -2)};
+        } else if ((name.startsWith("RS") || name.startsWith("PS")) && kind == 3) {
+            this.jwk = {"kty": "RSA", "n": field(key, -1), "e": field(key, -2)};
+        } else {
+            throw bad("its type does not fit the algorithm");
+        }
+        /* crypt checks points, curves and sizes on every call, so a dummy signature validates the key now. */
+        this.verify("", bytes.fromHex("00"));
+    }
+
+    func verify(any data, bytes signature): bool {
+        try {
+            return crypt.verify(this.algorithm, this.jwk, data, signature);
+        } catch (ValueError e) {
+            throw bad("it was refused");
+        }
+    }
+
+    /** The key's numbers, for comparing it with a certificate's key. */
+    func sameAs(dict<string, any> other): bool {
+        for (name, value in this.jwk) {
+            if ((other[name] ?? null) != value) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+export func decode(bytes raw): PublicKey {
+    return PublicKey(cbor.decodeMap(raw));
+}

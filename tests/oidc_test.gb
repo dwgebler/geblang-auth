@@ -1,0 +1,306 @@
+import bytes;
+import crypt;
+import gebauth.oidc as oidc;
+import gebauth.tests.base as base;
+import gebauth.tests.mock as mock;
+
+func discover(mock.MockProvider idp, dict<string, any> extra = {}): oidc.Client {
+    dict<string, any> opts = {
+        "clientId": "client-1",
+        "clientSecret": "0123456789abcdef0123456789abcdef",
+        "redirectUri": "https://app.example/callback",
+        "transport": idp,
+        "clock": idp.clock(),
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return oidc.discover(idp.issuer, opts);
+}
+
+func login(mock.MockProvider idp, oidc.Client c, dict<string, any> opts = {}): oidc.Login {
+    let start = c.begin(opts);
+    idp.nonce = start.flow.nonce as string;
+    return c.finish(start.flow, {"state": start.flow.state, "code": "abc"});
+}
+
+class OidcTest extends base.AuthTest {
+    @test
+    func signInReturnsVerifiedClaims(): void {
+        let idp = mock.MockProvider();
+        idp.claims = {"email": "ada@example.com", "email_verified": true};
+        let result = login(idp, discover(idp));
+        this.assertEquals("https://id.example", result.issuer);
+        this.assertEquals("user-1", result.subject);
+        this.assertEquals("ada@example.com", result.verifiedEmail());
+        this.assertEquals("at-1", result.tokens.accessToken);
+    }
+
+    @test
+    func anUnverifiedEmailIsNotReturned(): void {
+        let idp = mock.MockProvider();
+        idp.claims = {"email": "ada@example.com"};
+        this.assertNull(login(idp, discover(idp)).verifiedEmail());
+        idp.claims = {"email": "ada@example.com", "email_verified": false};
+        this.assertNull(login(idp, discover(idp)).verifiedEmail());
+        idp.claims = {"email": "ada@example.com", "email_verified": "true"};
+        this.assertEquals("ada@example.com", login(idp, discover(idp)).verifiedEmail());
+    }
+
+    @test
+    func eachBadClaimIsRefused(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        let cases = [
+            ["issuer_mismatch", {"iss": "https://evil.example"}],
+            ["issuer_mismatch", {"iss": null}],
+            ["audience_mismatch", {"aud": "someone-else"}],
+            ["audience_mismatch", {"aud": null}],
+            ["audience_mismatch", {"aud": ["client-1", "other"]}],
+            ["audience_mismatch", {"azp": "other"}],
+            ["token_expired", {"exp": idp.now - 61}],
+            ["invalid_claim", {"exp": null}],
+            ["invalid_claim", {"exp": "soon"}],
+            ["invalid_claim", {"iat": null}],
+            ["token_not_yet_valid", {"iat": idp.now + 61}],
+            ["token_not_yet_valid", {"nbf": idp.now + 61}],
+            ["invalid_claim", {"sub": null}],
+            ["invalid_claim", {"sub": ""}],
+            ["nonce_mismatch", {"nonce": "other"}],
+            ["nonce_mismatch", {"nonce": null}],
+            ["access_token_mismatch", {"at_hash": "AAAA"}],
+            [
+                "invalid_claim",
+                {"events": {"http://schemas.openid.net/event/backchannel-logout": {}}},
+            ],
+        ];
+        for (item in cases) {
+            idp.claims = item[1] as dict<string, any>;
+            this.refuses(item[0] as string, func(): any { return login(idp, c); });
+        }
+        idp.claims = {"aud": ["client-1", "other"], "azp": "client-1", "exp": idp.now - 59};
+        this.assertEquals("user-1", login(idp, c).subject);
+        idp.claims = {
+            "at_hash": bytes.toBase64Url(bytes.fromHex(crypt.sha256("at-1")).slice(0, 16)),
+        };
+        this.assertEquals("user-1", login(idp, c).subject);
+    }
+
+    @test
+    func maxAgeNeedsARecentSignIn(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        this.refuses("invalid_claim", func(): any { return login(idp, c, {"maxAge": 100}); });
+        idp.claims = {"auth_time": idp.now - 161};
+        this.refuses("login_too_old", func(): any { return login(idp, c, {"maxAge": 100}); });
+        idp.claims = {"auth_time": idp.now - 160};
+        this.assertEquals("user-1", login(idp, c, {"maxAge": 100}).subject);
+    }
+
+    @test
+    func forgedSignaturesAreRefused(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        let claims = idp.idClaims();
+        string good = idp.sign(claims);
+        c.verifyIdToken(good);
+        string other = crypt.generateEcKey();
+        this.refuses(
+            "bad_signature",
+            func(): any { return c.verifyIdToken(idp.sign(claims, {}, "ES256", other)); }
+        );
+        /* The public key's text used as an HMAC secret. */
+        this.refuses("algorithm_not_allowed", func(): any {
+            return c.verifyIdToken(idp.sign(claims, {}, "HS256", crypt.publicKey(idp.key)));
+        });
+        /* The client secret is not a signing key unless allowHs256 is set. */
+        this.refuses("algorithm_not_allowed", func(): any {
+            return c.verifyIdToken(
+                idp.sign(claims, {}, "HS256", "0123456789abcdef0123456789abcdef")
+            );
+        });
+        let parts = good.split(".");
+        string none = bytes.toBase64Url(bytes.fromString('{"alg":"none"}')) + "." + parts[1] + ".";
+        this.refuses("algorithm_not_allowed", func(): any { return c.verifyIdToken(none); });
+        this.refuses(
+            "unsupported_token",
+            func(): any { return c.verifyIdToken(idp.sign(claims, {"crit": ["x"], "x": 1})); }
+        );
+        for (text in ["", "a.b", "a.b.c", "a.b.c.d", good + "="]) {
+            this.refuses(
+                "malformed_token",
+                func(): any { return c.verifyIdToken(text == good + "=" ? "=" + good : text); }
+            );
+        }
+    }
+
+    @test
+    func hs256WorksOnlyWhenAllowed(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp, {"allowHs256": true});
+        string secret = "0123456789abcdef0123456789abcdef";
+        this.assertEquals(
+            "user-1",
+            c.verifyIdToken(idp.sign(idp.idClaims(), {}, "HS256", secret))["sub"]
+        );
+        this.refuses(
+            "bad_signature",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims(), {}, "HS256", "wrong")); }
+        );
+        this.assertEquals("user-1", c.verifyIdToken(idp.sign(idp.idClaims()))["sub"]);
+    }
+
+    @test
+    func rotatedKeysAreFetchedOnceThenRateLimited(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        string address = idp.issuer + "/jwks";
+        c.verifyIdToken(idp.sign(idp.idClaims()));
+        c.verifyIdToken(idp.sign(idp.idClaims()));
+        this.assertEquals(1, idp.countTo(address));
+        idp.now += 31;
+        idp.key = crypt.generateEcKey();
+        idp.keyId = "k2";
+        c.verifyIdToken(idp.sign(idp.idClaims()));
+        this.assertEquals(2, idp.countTo(address));
+        for (i in 1..5) {
+            this.refuses(
+                "unknown_key",
+                func(): any {
+                    return c.verifyIdToken(idp.sign(idp.idClaims(), {"kid": "bogus${i}"}));
+                }
+            );
+        }
+        this.assertEquals(2, idp.countTo(address));
+    }
+
+    @test
+    func keysRotatedUnderTheSameNameAreFound(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        c.verifyIdToken(idp.sign(idp.idClaims()));
+        idp.now += 31;
+        idp.key = crypt.generateEcKey();
+        this.assertEquals("user-1", c.verifyIdToken(idp.sign(idp.idClaims()))["sub"]);
+    }
+
+    @test
+    func aKeyOutageDoesNotEndSignIns(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        c.verifyIdToken(idp.sign(idp.idClaims()));
+        idp.reply(idp.issuer + "/jwks", 503, "down");
+        idp.now += 3601;
+        this.assertEquals("user-1", c.verifyIdToken(idp.sign(idp.idClaims()))["sub"]);
+        idp.now += 86400;
+        this.refuses(
+            "keys_unavailable",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims())); }
+        );
+    }
+
+    @test
+    func unsuitableKeysAreIgnored(): void {
+        let idp = mock.MockProvider();
+        let ec = crypt.jwk(crypt.publicKey(idp.key), {"kid": "k1"});
+        let enc = ec.copy();
+        enc["use"] = "enc";
+        string weak = crypt.generateRsaKey(1024);
+        let rsa = crypt.jwk(crypt.publicKey(weak), {"kid": "k1"});
+        string address = idp.issuer + "/jwks";
+        let c = discover(idp);
+        idp.reply(address, 200, {"keys": [enc, "junk", {}]});
+        this.refuses(
+            "unknown_key",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims())); }
+        );
+        idp.reply(address, 200, {"keys": [rsa]});
+        let d = discover(idp);
+        string token = crypt.jwtSign(idp.idClaims(), weak, {"alg": "RS256", "kid": "k1"});
+        this.refuses("unknown_key", func(): any { return d.verifyIdToken(token); });
+        /* A shared kid, and a token with no kid at all, still find the right key. */
+        idp.reply(address, 200, {"keys": [rsa, enc, ec]});
+        let e = discover(idp);
+        this.assertEquals("user-1", e.verifyIdToken(idp.sign(idp.idClaims()))["sub"]);
+        this.assertEquals("user-1", e.verifyIdToken(idp.sign(idp.idClaims(), {"kid": null}))["sub"]);
+    }
+
+    @test
+    func discoveryChecksTheIssuer(): void {
+        let idp = mock.MockProvider();
+        let config = idp.configuration();
+        config["issuer"] = "https://id.example/";
+        idp.reply(idp.issuer + "/.well-known/openid-configuration", 200, config);
+        this.refuses("issuer_mismatch", func(): any { return discover(idp); });
+        idp.reply(idp.issuer + "/.well-known/openid-configuration", 404, "");
+        this.refuses("discovery_failed", func(): any { return discover(idp); });
+        this.assertThrowsOf(
+            func(): any { return oidc.discover("http://id.example", {"transport": idp}); },
+            "ValueError"
+        );
+    }
+
+    @test
+    func discoveryAdaptsToTheProvider(): void {
+        let idp = mock.MockProvider();
+        let config = idp.configuration();
+        config["authorization_response_iss_parameter_supported"] = true;
+        config["token_endpoint_auth_methods_supported"] = ["client_secret_post"];
+        idp.reply(idp.issuer + "/.well-known/openid-configuration", 200, config);
+        let c = discover(idp);
+        this.assertTrue(c.oauth.requireIssuer);
+        this.assertEquals("post", c.oauth.authMethod);
+        config["token_endpoint"] = "http://id.example/token";
+        idp.reply(idp.issuer + "/.well-known/openid-configuration", 200, config);
+        this.assertThrowsOf(func(): any { return discover(idp); }, "ValueError");
+    }
+
+    @test
+    func userinfoMustMatchTheSignedInUser(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        idp.reply(idp.issuer + "/userinfo", 200, {"sub": "user-1", "name": "Ada"});
+        this.assertEquals("Ada", c.userinfo("at-1", "user-1")["name"]);
+        this.assertEquals("Bearer at-1", idp.last()["headers"]["Authorization"]);
+        this.refuses("subject_mismatch", func(): any { return c.userinfo("at-1", "user-2"); });
+    }
+
+    @test
+    func logoutUrlAndLogoutTokens(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        let q = mock.query(c.logoutUrl({"idToken": "tok", "returnTo": "https://app.example/"}));
+        this.assertEquals("tok", q["id_token_hint"]);
+        this.assertEquals("https://app.example/", q["post_logout_redirect_uri"]);
+
+        let claims = idp.idClaims();
+        claims.remove("nonce");
+        claims["jti"] = "j1";
+        claims["sid"] = "s1";
+        this.refuses("invalid_claim", func(): any { return c.verifyLogoutToken(idp.sign(claims)); });
+        claims["events"] = {"other": {}};
+        this.refuses("invalid_claim", func(): any { return c.verifyLogoutToken(idp.sign(claims)); });
+        claims["events"] = {"http://schemas.openid.net/event/backchannel-logout": {}};
+        let notice = c.verifyLogoutToken(idp.sign(claims));
+        this.assertEquals("user-1", notice.subject);
+        this.assertEquals("s1", notice.sessionId);
+        this.assertEquals("j1", notice.tokenId);
+        claims["nonce"] = "n";
+        this.refuses("invalid_claim", func(): any { return c.verifyLogoutToken(idp.sign(claims)); });
+        claims.remove("nonce");
+        claims.remove("sub");
+        claims.remove("sid");
+        this.refuses("invalid_claim", func(): any { return c.verifyLogoutToken(idp.sign(claims)); });
+    }
+
+    @test
+    func aFlowWithoutANonceIsRefused(): void {
+        let idp = mock.MockProvider();
+        let c = discover(idp);
+        let flow = c.oauth.begin().flow;
+        this.refuses(
+            "invalid_flow",
+            func(): any { return c.finish(flow, {"state": flow.state, "code": "x"}); }
+        );
+    }
+}

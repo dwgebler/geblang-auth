@@ -1,0 +1,170 @@
+module gebauth.bearer;
+import gebauth.errors as errors;
+import gebauth.jwks as jwks;
+import gebauth.jwt as jwt;
+import gebauth.oauth2 as oauth2;
+import gebauth.support as support;
+
+/** An accepted access token. */
+export class Access {
+    string subject;
+    string clientId;
+    list<string> scopes;
+    dict<string, any> claims;
+
+    func Access(dict<string, any> claims) {
+        let subject = claims["sub"] ?? null;
+        this.subject = subject instanceof string ? subject as string : "";
+        let client = claims["client_id"] ?? claims["azp"] ?? null;
+        this.clientId = client instanceof string ? client as string : "";
+        this.scopes = scopesOf(claims);
+        this.claims = claims;
+    }
+
+    func hasScope(string scope): bool {
+        return this.scopes.contains(scope);
+    }
+
+    /** Throws `insufficient_scope` unless every scope was granted. */
+    func requireScopes(list<string> wanted): void {
+        for (scope in wanted) {
+            if (!this.hasScope(scope)) {
+                throw errors.AuthError("insufficient_scope", "the token lacks a required scope");
+            }
+        }
+    }
+}
+
+/* `scope` is a space-separated string; some providers send a list or `scp` instead. */
+func scopesOf(dict<string, any> claims): list<string> {
+    let value = claims["scope"] ?? claims["scp"] ?? null;
+    if (value instanceof string) {
+        return [s for s in (value as string).split(" ") if !s.isEmpty()];
+    }
+    list<string> out = [];
+    if (value instanceof list) {
+        for (item in value as list<any>) {
+            if (item instanceof string) {
+                out.push(item as string);
+            }
+        }
+    }
+    return out;
+}
+
+/** The token from an `Authorization: Bearer` header value, or null when there is none. */
+export func tokenFrom(?string authorization): ?string {
+    if (authorization == null || !authorization.lower().startsWith("bearer ")) {
+        return null;
+    }
+    string token = authorization.substring(7).trim();
+    return token.isEmpty() || token.contains(" ") ? null : token;
+}
+
+/** The `WWW-Authenticate` value for a refused request (RFC 6750). Send it with 403 for `insufficient_scope`, else 401. */
+export func challenge(?errors.AuthError failure = null, list<string> scopes = []): string {
+    if (failure == null) {
+        return "Bearer";
+    }
+    string code = failure.code == "insufficient_scope" ? "insufficient_scope" : "invalid_token";
+    string out = "Bearer error=\"${code}\"";
+    if (!scopes.isEmpty()) {
+        out = out + ", scope=\"" + scopes.join(" ").replace("\\", "").replace("\"", "") + "\"";
+    }
+    return out;
+}
+
+/** Checks access tokens. */
+export interface Verifier {
+    func verify(string token): Access;
+}
+
+/**
+ * Accepts JWT access tokens (RFC 9068) without calling the provider.
+ * `audience` is this API's identifier, not a client id. ID tokens are
+ * refused. Set `requireType` to false only for a provider that does not
+ * mark its access tokens with the type "at+jwt".
+ */
+export class JwtVerifier implements Verifier {
+    string issuer;
+    string audience;
+    bool requireType;
+    int leewaySeconds;
+    callable clock;
+    jwks.KeySet keys;
+
+    func JwtVerifier(dict<string, any> opts) {
+        support.checkOptions("JwtVerifier", opts, [
+            "issuer",
+            "audience",
+            "jwksUri",
+            "requireType",
+            "leewaySeconds",
+            "transport",
+            "clock",
+        ]);
+        this.issuer = support.requiredOption("JwtVerifier", opts, "issuer");
+        this.audience = support.requiredOption("JwtVerifier", opts, "audience");
+        this.requireType = support.boolOption("JwtVerifier", opts, "requireType", true);
+        this.leewaySeconds = support.intOption("JwtVerifier", opts, "leewaySeconds", 30, 0);
+        this.clock = support.clockOption("JwtVerifier", opts);
+        this.keys = jwks.KeySet(
+            support.requiredOption("JwtVerifier", opts, "jwksUri"),
+            opts.pick(["transport", "clock"])
+        );
+    }
+
+    func verify(string token): Access {
+        let kind = jwt.header(token)["typ"] ?? null;
+        string name = kind instanceof string ? (kind as string).lower().removePrefix("application/") : "";
+        if (this.requireType && name != "at+jwt") {
+            throw errors.AuthError("unsupported_token", "the token is not an access token");
+        }
+        let claims = this.keys.verify(token, {
+            "issuer": this.issuer,
+            "audience": this.audience,
+            "leewaySeconds": this.leewaySeconds,
+            "now": (this.clock)() as int,
+        });
+        jwt.timeClaim(claims, "exp");
+        jwt.stringClaim(claims, "sub");
+        if (claims.contains("nonce") || claims.contains("at_hash")) {
+            throw errors.AuthError("unsupported_token", "an ID token is not an access token");
+        }
+        return Access(claims);
+    }
+}
+
+/**
+ * Accepts any token by asking the provider about it (RFC 7662). Slower,
+ * but works for opaque tokens and notices revocation at once. `audience`
+ * is checked unless it is empty: leave it empty only when the provider
+ * issues tokens for no other API.
+ */
+export class IntrospectionVerifier implements Verifier {
+    oauth2.Client client;
+    string audience;
+
+    func IntrospectionVerifier(oauth2.Client client, string audience) {
+        this.client = client;
+        this.audience = audience;
+    }
+
+    func verify(string token): Access {
+        let claims = this.client.introspect(token, "access_token");
+        if (claims == null) {
+            throw errors.AuthError("invalid_token", "the token is not active");
+        }
+        ?int expiry = support.wholeNumber(claims["exp"] ?? null);
+        if (expiry != null && this.client.now() >= expiry) {
+            throw errors.AuthError("token_expired", "the token has expired");
+        }
+        if (!this.audience.isEmpty()) {
+            let aud = claims["aud"] ?? null;
+            if (!(aud == this.audience || (aud instanceof list && (aud as list<any>).contains(this.audience)))) {
+                throw errors.AuthError("audience_mismatch", "the token is for a different API");
+            }
+        }
+        return Access(claims);
+    }
+}

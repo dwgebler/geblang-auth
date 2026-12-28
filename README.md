@@ -1,0 +1,115 @@
+# geblang-auth
+
+Authentication building blocks for Geblang, with no framework dependency.
+
+| Module | What it does |
+|---|---|
+| `gebauth.oidc` | OpenID Connect sign-in, logout and ID token checks |
+| `gebauth.providers` | Google, Microsoft, Apple, GitLab and GitHub |
+| `gebauth.oauth2` | OAuth2 client: code flow with PKCE, client credentials, device flow, refresh, revocation, introspection |
+| `gebauth.bearer` | Checks access tokens sent to your API |
+| `gebauth.webauthn` | Passkeys and security keys |
+| `gebauth.otp` | Authenticator app codes (TOTP and HOTP) |
+| `gebauth.recovery` | Single-use recovery codes |
+
+**Status:** in development, not yet released. Needs Geblang 1.55 or later.
+
+The package never stores anything. Methods that start something return a `flow`; keep it in the
+user's server-side session, and **delete it before calling `finish`** so that it works only once.
+
+## Sign in with a provider
+
+```gb
+import gebauth.providers as providers;
+
+# Once, at startup: this fetches the provider's configuration.
+let google = providers.google({
+    "clientId": clientId,
+    "clientSecret": clientSecret,
+    "redirectUri": "https://example.com/auth/google/callback",
+});
+
+# When the user clicks "Sign in".
+let start = google.begin();
+session["login"] = start.flow.toDict();
+# Redirect to start.url.
+
+# In the callback. `query` is a dict of the query parameters.
+let flow = oauth2.Flow(session["login"]);
+session.remove("login");
+let login = google.finish(flow, query);
+```
+
+Find the account by `login.issuer` and `login.subject` together. Do not link accounts by email address
+alone. `login.verifiedEmail()` is null unless the provider vouches for the address.
+
+For any other OpenID Connect provider, use `oidc.discover(issuer, options)`. Apple posts its callback
+from its own site, so the cookie holding that flow needs `SameSite=None; Secure`.
+
+## Passkeys
+
+```gb
+import gebauth.webauthn as webauthn;
+
+let site = webauthn.RelyingParty({
+    "id": "example.com",
+    "name": "Example",
+    "origins": ["https://example.com"],
+});
+
+# Register, for a user who is already signed in.
+let start = site.beginRegistration(user.publicId, user.name, existing: user.passkeys);
+# Send start.options as JSON, keep start.flow, then with the browser's answer:
+let credential = site.finishRegistration(flow, answer);
+
+# Sign in.
+let start = site.beginAuthentication();
+let stored = findPasskey(webauthn.credentialId(answer));
+let result = site.finishAuthentication(flow, answer, stored);
+```
+
+- Store credentials with a unique index on `id`, and save `result.credential` after each sign-in.
+- `userHandle` is kept on the user's device: use a random id, never an email address.
+- When `result.userVerified` is true, the passkey counts as two factors.
+- `gebauth.webauthn.browser.SCRIPT` is the matching JavaScript, with `register` and `signIn`.
+
+## Protect an API
+
+```gb
+import gebauth.bearer as bearer;
+
+let verifier = bearer.JwtVerifier({
+    "issuer": "https://id.example.com",
+    "audience": "https://api.example.com",
+    "jwksUri": "https://id.example.com/jwks",
+});
+let access = verifier.verify(token);
+access.requireScopes(["orders:read"]);
+```
+
+## Authenticator app codes
+
+```gb
+import gebauth.otp as otp;
+
+string secret = otp.generateSecret();
+string address = otp.totpUri(secret, "Example", "ada@example.com");    # show as a QR code
+?int step = otp.verifyTotp(secret, code, now, afterStep: user.lastStep);
+```
+
+Null means the code is wrong. Otherwise save the step, so the code cannot be used again. Always limit failed attempts.
+
+## Errors
+
+Every refusal throws `gebauth.errors.AuthError` with a stable `code`, such as `state_mismatch` or
+`token_expired`. Wrong settings throw `ValueError`. Messages never contain secrets.
+
+## Known limits
+
+- ID and access tokens signed with PS256, PS384 or PS512 are not accepted yet.
+- TPM attestation (Windows Hello) is checked but never marked as trusted yet. Sign-in is not affected.
+
+## Development
+
+`make` checks the code and runs the tests on both Geblang backends. The WebAuthn fixtures in
+`tests/fixtures` are the W3C's official test vectors.

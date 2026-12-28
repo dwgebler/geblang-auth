@@ -1,0 +1,566 @@
+module gebauth.webauthn;
+import bytes;
+import gebauth.errors as errors;
+import gebauth.support as support;
+import gebauth.webauthn.attestation as attestation;
+import gebauth.webauthn.authdata as authdata;
+import gebauth.webauthn.cbor as cbor;
+import gebauth.webauthn.cose as cose;
+import url;
+
+/** Whether the user must prove who they are (PIN or biometrics), not only that they are present. */
+const list<string> VERIFICATION = ["required", "preferred", "discouraged"];
+
+/**
+ * A registered passkey. Store every field, with a unique index on `id`:
+ * that index is what stops one passkey being claimed by two accounts.
+ */
+export class Credential {
+    string id;
+    /** The COSE public key in base64url. */
+    string publicKey;
+    /** The opaque user id given at registration, in base64url. */
+    string userHandle;
+    int signCount;
+    list<string> transports;
+    /** The authenticator model, all zeros when it is not disclosed. */
+    string aaguid;
+    /** Whether it can be synced between devices, and whether it has been. */
+    bool backupEligible;
+    bool backedUp;
+    /** Whether the user has ever been verified with it. */
+    bool userVerified;
+    /** The attestation format received: "none" for most passkeys. */
+    string attestationFormat;
+    /** True only when a certificate chain led to one of your trusted roots. */
+    bool attestationTrusted;
+
+    func Credential(dict<string, any> data) {
+        string label = "Credential";
+        this.id = support.requiredOption(label, data, "id");
+        this.publicKey = support.requiredOption(label, data, "publicKey");
+        this.userHandle = support.requiredOption(label, data, "userHandle");
+        this.signCount = support.intOption(label, data, "signCount", 0, 0);
+        this.transports = support.stringsOption(label, data, "transports", []);
+        this.aaguid = support.stringOption(label, data, "aaguid");
+        this.backupEligible = support.boolOption(label, data, "backupEligible", false);
+        this.backedUp = support.boolOption(label, data, "backedUp", false);
+        this.userVerified = support.boolOption(label, data, "userVerified", false);
+        this.attestationFormat = support.stringOption(label, data, "attestationFormat", "none");
+        this.attestationTrusted = support.boolOption(label, data, "attestationTrusted", false);
+    }
+
+    /** A JSON-safe form for storage. `Credential(dict)` restores it. */
+    func toDict(): dict<string, any> {
+        return {
+            "id": this.id,
+            "publicKey": this.publicKey,
+            "userHandle": this.userHandle,
+            "signCount": this.signCount,
+            "transports": this.transports,
+            "aaguid": this.aaguid,
+            "backupEligible": this.backupEligible,
+            "backedUp": this.backedUp,
+            "userVerified": this.userVerified,
+            "attestationFormat": this.attestationFormat,
+            "attestationTrusted": this.attestationTrusted,
+        };
+    }
+}
+
+/**
+ * What must be remembered between sending options to the browser and its
+ * answer. Keep it in the user's session, and delete it before calling a
+ * `finish` method so that it works only once.
+ */
+export class Flow {
+    string kind;
+    string challenge;
+    string verification;
+    string userHandle;
+    list<string> allowed;
+    int expiresAt;
+
+    func Flow(dict<string, any> data) {
+        let expiry = support.wholeNumber(data["expiresAt"] ?? null);
+        for (name in ["kind", "challenge", "verification", "userHandle"]) {
+            if (!((data[name] ?? null) instanceof string)) {
+                throw errors.AuthError("invalid_flow", "the stored passkey flow is not valid");
+            }
+        }
+        if (expiry == null || (data["challenge"] as string).isEmpty() || !VERIFICATION.contains(data["verification"] as string)) {
+            throw errors.AuthError("invalid_flow", "the stored passkey flow is not valid");
+        }
+        this.kind = data["kind"] as string;
+        this.challenge = data["challenge"] as string;
+        this.verification = data["verification"] as string;
+        this.userHandle = data["userHandle"] as string;
+        this.allowed = support.stringsOption("Flow", data, "allowed", []);
+        this.expiresAt = expiry;
+    }
+
+    /** A JSON-safe form for session storage. `Flow(dict)` restores it. */
+    func toDict(): dict<string, any> {
+        return {
+            "kind": this.kind,
+            "challenge": this.challenge,
+            "verification": this.verification,
+            "userHandle": this.userHandle,
+            "allowed": this.allowed,
+            "expiresAt": this.expiresAt,
+        };
+    }
+}
+
+/** Send `options` to the browser as JSON and store `flow`. */
+export class Ceremony {
+    dict<string, any> options;
+    Flow flow;
+
+    func Ceremony(dict<string, any> options, Flow flow) {
+        this.options = options;
+        this.flow = flow;
+    }
+}
+
+/** A successful sign-in. */
+export class Authentication {
+    /** The credential with its new sign count and backup state. Store it again. */
+    Credential credential;
+    /** True when the user gave a PIN or biometric, which makes this two factors. */
+    bool userVerified;
+    /**
+     * True when the sign count went backwards, which can mean the key was
+     * copied. Synced passkeys always report zero, which is not a warning.
+     */
+    bool signCountRegressed;
+
+    func Authentication(Credential credential, bool userVerified, bool signCountRegressed) {
+        this.credential = credential;
+        this.userVerified = userVerified;
+        this.signCountRegressed = signCountRegressed;
+    }
+}
+
+/* A field of the browser's answer that must be base64url. */
+func binary(dict<string, any> data, string name): bytes {
+    ?bytes value = support.decodeBase64Url(data[name] ?? null);
+    if (value == null) {
+        throw errors.AuthError("malformed_response", "the browser's response has no valid ${name}");
+    }
+    return value;
+}
+
+/** The credential id in a browser's sign-in answer, for finding the stored credential. */
+export func credentialId(dict<string, any> response): string {
+    bytes raw = binary(response, "rawId");
+    string id = bytes.toBase64Url(raw);
+    if ((response["id"] ?? null) != id || (response["type"] ?? null) != "public-key" || raw.length() < 1 || raw.length() > 1023) {
+        throw errors.AuthError("malformed_response", "the browser's response has no valid credential id");
+    }
+    return id;
+}
+
+func inner(dict<string, any> response): dict<string, any> {
+    let value = response["response"] ?? null;
+    if (!(value instanceof dict)) {
+        throw errors.AuthError("malformed_response", "the browser's response is incomplete");
+    }
+    return value as dict<string, any>;
+}
+
+/**
+ * The site that passkeys belong to. Options:
+ * - `id`: its domain, such as "example.com". Passkeys work on it and its subdomains.
+ * - `name`: shown to the user.
+ * - `origins`: the exact origins that may use passkeys, such as "https://example.com".
+ * - `topOrigins`: sites allowed to embed yours in a frame. None by default.
+ * - `userVerification`: "required", "preferred" (default) or "discouraged".
+ * - `algorithms`: COSE numbers in order of preference. Default EdDSA, ES256, RS256.
+ * - `attestation`: "none" (default) or "direct", to learn the authenticator's model.
+ * - `attestationRoots`: PEM roots to trust, or a function from an AAGUID to PEM roots.
+ * - `requireTrustedAttestation`: refuse authenticators outside those roots.
+ * - `rejectSignCountRegression`: refuse a sign-in whose sign count went backwards.
+ * - `timeoutSeconds`: how long the user has. Default 300.
+ */
+export class RelyingParty {
+    string id;
+    string name;
+    list<string> origins;
+    list<string> topOrigins;
+    string userVerification;
+    list<int> algorithms;
+    string attestation;
+    any attestationRoots;
+    bool requireTrustedAttestation;
+    bool rejectSignCountRegression;
+    int timeoutSeconds;
+    callable clock;
+
+    func RelyingParty(dict<string, any> opts) {
+        string label = "RelyingParty";
+        support.checkOptions(label, opts, [
+            "id",
+            "name",
+            "origins",
+            "topOrigins",
+            "userVerification",
+            "algorithms",
+            "attestation",
+            "attestationRoots",
+            "requireTrustedAttestation",
+            "rejectSignCountRegression",
+            "timeoutSeconds",
+            "clock",
+        ]);
+        this.id = support.requiredOption(label, opts, "id");
+        this.name = support.requiredOption(label, opts, "name");
+        this.origins = support.stringsOption(label, opts, "origins", []);
+        this.topOrigins = support.stringsOption(label, opts, "topOrigins", []);
+        if (this.id.contains("/") || this.id.contains(":")) {
+            throw ValueError("RelyingParty: id must be a domain name");
+        }
+        if (this.origins.isEmpty()) {
+            throw ValueError("RelyingParty: origins is required");
+        }
+        for (origin in this.origins) {
+            this._checkOrigin(origin);
+        }
+        this.userVerification = support.stringOption(label, opts, "userVerification", "preferred");
+        if (!VERIFICATION.contains(this.userVerification)) {
+            throw ValueError("RelyingParty: userVerification must be required, preferred or discouraged");
+        }
+        this.algorithms = [];
+        for (number in (opts["algorithms"] ?? [-8, -7, -257]) as list<any>) {
+            if (!(number instanceof int) || !cose.ALGORITHMS.contains(number as int)) {
+                throw ValueError("RelyingParty: algorithms has an unsupported value");
+            }
+            this.algorithms.push(number as int);
+        }
+        if (this.algorithms.isEmpty()) {
+            throw ValueError("RelyingParty: algorithms must not be empty");
+        }
+        this.attestation = support.stringOption(label, opts, "attestation", "none");
+        if (!["none", "direct"].contains(this.attestation)) {
+            throw ValueError("RelyingParty: attestation must be none or direct");
+        }
+        let roots = opts["attestationRoots"] ?? [];
+        this.attestationRoots = roots instanceof callable ? roots : support.stringsOption(label, opts, "attestationRoots", []);
+        this.requireTrustedAttestation = support.boolOption(
+            label,
+            opts,
+            "requireTrustedAttestation",
+            false
+        );
+        if (this.requireTrustedAttestation && (this.attestation != "direct" || !opts.contains("attestationRoots"))) {
+            throw ValueError("RelyingParty: requireTrustedAttestation needs attestation direct and attestationRoots");
+        }
+        this.rejectSignCountRegression = support.boolOption(
+            label,
+            opts,
+            "rejectSignCountRegression",
+            false
+        );
+        this.timeoutSeconds = support.intOption(label, opts, "timeoutSeconds", 300, 1);
+        this.clock = support.clockOption(label, opts);
+    }
+
+    /* An origin is scheme and host only, and browsers write it in one way. */
+    func _checkOrigin(string origin): void {
+        if (origin.startsWith("android:apk-key-hash:")) {
+            return;
+        }
+        support.requireSecureUrl("RelyingParty: origin", origin);
+        let parts = url.parse(origin);
+        string host = parts["host"] as string;
+        string port = parts["port"] as string;
+        string plain = "${parts["scheme"]}://${host}" + (port.isEmpty() ? "" : ":" + port);
+        if (origin != plain || origin != origin.lower()) {
+            throw ValueError("RelyingParty: origin must have no path, trailing slash or capitals: ${origin}");
+        }
+        if (host != this.id && !host.endsWith("." + this.id)) {
+            throw ValueError("RelyingParty: origin ${origin} is not on the domain ${this.id}");
+        }
+    }
+
+    func _now(): int {
+        return (this.clock)() as int;
+    }
+
+    func _verification(dict<string, any> opts): string {
+        string value = support.stringOption(
+            "options",
+            opts,
+            "userVerification",
+            this.userVerification
+        );
+        if (!VERIFICATION.contains(value)) {
+            throw ValueError("userVerification must be required, preferred or discouraged");
+        }
+        return value;
+    }
+
+    func _flow(string kind, string verification, string userHandle, list<string> allowed): Flow {
+        return Flow({
+            "kind": kind,
+            "challenge": support.randomToken(),
+            "verification": verification,
+            "userHandle": userHandle,
+            "allowed": allowed,
+            "expiresAt": this._now() + this.timeoutSeconds,
+        });
+    }
+
+    func _descriptors(list<Credential> credentials): list<any> {
+        list<any> out = [];
+        for (item in credentials) {
+            dict<string, any> entry = {"type": "public-key", "id": item.id};
+            if (!item.transports.isEmpty()) {
+                entry["transports"] = item.transports;
+            }
+            out.push(entry);
+        }
+        return out;
+    }
+
+    /**
+     * Starts registering a passkey for a signed-in user. `userHandle` is a
+     * permanent opaque id of at most 64 bytes. It is stored on the user's
+     * device, so it must not be an email address or other personal data.
+     * `existing` stops the same device being registered twice.
+     */
+    func beginRegistration(string userHandle, string userName, string displayName = "", list<Credential> existing = [], dict<string, any> opts = {}): Ceremony {
+        support.checkOptions("beginRegistration", opts, [
+            "userVerification",
+            "residentKey",
+            "authenticatorAttachment",
+            "hints",
+        ]);
+        if (userHandle.isEmpty() || userHandle.byteLength() > 64) {
+            throw ValueError("beginRegistration: userHandle must be from 1 to 64 bytes");
+        }
+        string residentKey = support.stringOption(
+            "beginRegistration",
+            opts,
+            "residentKey",
+            "required"
+        );
+        string verification = this._verification(opts);
+        string handle = bytes.toBase64Url(bytes.fromString(userHandle));
+        let flow = this._flow("registration", verification, handle, []);
+        dict<string, any> selection = {
+            "residentKey": residentKey,
+            "requireResidentKey": residentKey == "required",
+            "userVerification": verification,
+        };
+        if (opts.contains("authenticatorAttachment")) {
+            selection["authenticatorAttachment"] = opts["authenticatorAttachment"];
+        }
+        dict<string, any> options = {
+            "rp": {"id": this.id, "name": this.name},
+            "user": {
+                "id": handle,
+                "name": userName,
+                "displayName": displayName.isEmpty() ? userName : displayName,
+            },
+            "challenge": flow.challenge,
+            "pubKeyCredParams": [{"type": "public-key", "alg": number} for number in this.algorithms],
+            "timeout": this.timeoutSeconds * 1000,
+            "excludeCredentials": this._descriptors(existing),
+            "authenticatorSelection": selection,
+            "attestation": this.attestation,
+        };
+        if (opts.contains("hints")) {
+            options["hints"] = opts["hints"];
+        }
+        return Ceremony(options, flow);
+    }
+
+    /**
+     * Starts a sign-in. Pass the user's credentials when you already know
+     * who is signing in, or none to let the user pick a passkey.
+     */
+    func beginAuthentication(list<Credential> credentials = [], dict<string, any> opts = {}): Ceremony {
+        support.checkOptions("beginAuthentication", opts, ["userVerification", "hints"]);
+        string verification = this._verification(opts);
+        let flow = this._flow(
+            "authentication",
+            verification,
+            credentials.isEmpty() ? "" : credentials[0].userHandle,
+            [item.id for item in credentials]
+        );
+        dict<string, any> options = {
+            "rpId": this.id,
+            "challenge": flow.challenge,
+            "timeout": this.timeoutSeconds * 1000,
+            "allowCredentials": this._descriptors(credentials),
+            "userVerification": verification,
+        };
+        if (opts.contains("hints")) {
+            options["hints"] = opts["hints"];
+        }
+        return Ceremony(options, flow);
+    }
+
+    func _checkFlow(Flow flow, string kind): void {
+        if (flow.kind != kind) {
+            throw errors.AuthError("invalid_flow", "the stored passkey flow is for something else");
+        }
+        if (this._now() >= flow.expiresAt) {
+            throw errors.AuthError("flow_expired", "the passkey request took too long");
+        }
+    }
+
+    /* Checks what the browser says it did, and returns the hash the authenticator signed. */
+    func _checkClient(bytes raw, string kind, Flow flow): bytes {
+        ?dict<string, any> client = raw.isUtf8() ? support.parseObject(raw.toString()) : null;
+        if (client == null) {
+            throw errors.AuthError("malformed_response", "the browser's client data is not valid");
+        }
+        if ((client["type"] ?? null) != kind) {
+            throw errors.AuthError("wrong_ceremony", "the response is for a different kind of request");
+        }
+        let challenge = client["challenge"] ?? null;
+        if (!(challenge instanceof string) || !support.same(challenge as string, flow.challenge)) {
+            throw errors.AuthError("challenge_mismatch", "the response does not belong to this request");
+        }
+        let origin = client["origin"] ?? null;
+        if (!(origin instanceof string) || !this.origins.contains(origin as string)) {
+            throw errors.AuthError("origin_mismatch", "the response came from a different site");
+        }
+        let top = client["topOrigin"] ?? null;
+        if ((client["crossOrigin"] ?? false) != false || top != null) {
+            /* In a frame on another site. Some browsers do not say which one, so that is refused too. */
+            if (!(top instanceof string) || !this.topOrigins.contains(top as string)) {
+                throw errors.AuthError("origin_mismatch", "the request was made inside another site");
+            }
+        }
+        return support.sha256(raw);
+    }
+
+    func _checkAuthenticator(authdata.AuthenticatorData data, Flow flow): void {
+        if (data.rpIdHash != support.sha256(this.id)) {
+            throw errors.AuthError("rp_mismatch", "the passkey belongs to a different site");
+        }
+        if (!data.userPresent) {
+            throw errors.AuthError("user_not_present", "the user did not confirm the request");
+        }
+        if (flow.verification == "required" && !data.userVerified) {
+            throw errors.AuthError("user_not_verified", "the user was not verified");
+        }
+    }
+
+    /**
+     * Completes a registration. `response` is the browser's answer as a
+     * dict. Before saving the result, make sure no account has its `id`.
+     */
+    func finishRegistration(Flow flow, dict<string, any> response): Credential {
+        this._checkFlow(flow, "registration");
+        string id = credentialId(response);
+        let answer = inner(response);
+        bytes clientHash = this._checkClient(
+            binary(answer, "clientDataJSON"),
+            "webauthn.create",
+            flow
+        );
+        let object = cbor.decodeMap(binary(answer, "attestationObject"));
+        let format = object["fmt"] ?? null;
+        let statement = object["attStmt"] ?? null;
+        let rawData = object["authData"] ?? null;
+        if (!(format instanceof string) || !(statement instanceof dict) || !(rawData instanceof bytes)) {
+            throw errors.AuthError("malformed_response", "the attestation object is incomplete");
+        }
+        let data = authdata.AuthenticatorData(rawData as bytes);
+        this._checkAuthenticator(data, flow);
+        if (data.credentialId == null || data.publicKey == null || bytes.toBase64Url(data.credentialId as bytes) != id) {
+            throw errors.AuthError("malformed_response", "the authenticator data does not describe this credential");
+        }
+        let key = cose.decode(data.publicKey as bytes);
+        if (!this.algorithms.contains(key.cose)) {
+            throw errors.AuthError("invalid_key", "the credential uses an algorithm that was not offered");
+        }
+        string aaguid = authdata.aaguidText(data.aaguid as bytes);
+        bool trusted = false;
+        /* Without "direct" the statement was not asked for, and nothing relies on it. */
+        if (this.attestation == "direct") {
+            let evidence = attestation.verify(
+                format as string,
+                statement as dict<any, any>,
+                data,
+                clientHash,
+                key
+            );
+            let roots = this.attestationRoots instanceof callable ? (this.attestationRoots as callable)(aaguid) : this.attestationRoots;
+            trusted = attestation.isTrusted(evidence.chain, roots as list<string>, this._now());
+            if (this.requireTrustedAttestation && !trusted) {
+                throw errors.AuthError("untrusted_authenticator", "this kind of authenticator is not accepted");
+            }
+        }
+        list<string> transports = [];
+        let given = answer["transports"] ?? null;
+        if (given instanceof list) {
+            for (item in given as list<any>) {
+                if (item instanceof string && transports.length() < 8 && (item as string).matchesRegex("^[a-z-]{1,32}$")) {
+                    transports.push(item as string);
+                }
+            }
+        }
+        return Credential({
+            "id": id,
+            "publicKey": bytes.toBase64Url(data.publicKey as bytes),
+            "userHandle": flow.userHandle,
+            "signCount": data.signCount,
+            "transports": transports,
+            "aaguid": aaguid,
+            "backupEligible": data.backupEligible,
+            "backedUp": data.backedUp,
+            "userVerified": data.userVerified,
+            "attestationFormat": format,
+            "attestationTrusted": trusted,
+        });
+    }
+
+    /**
+     * Completes a sign-in. `stored` is the credential whose id is
+     * `credentialId(response)`; sign in the user who owns it.
+     */
+    func finishAuthentication(Flow flow, dict<string, any> response, Credential stored): Authentication {
+        this._checkFlow(flow, "authentication");
+        string id = credentialId(response);
+        if (id != stored.id || (!flow.allowed.isEmpty() && !flow.allowed.contains(id))) {
+            throw errors.AuthError("credential_mismatch", "the passkey was not one of those requested");
+        }
+        let answer = inner(response);
+        let handle = answer["userHandle"] ?? null;
+        /* Without a list of credentials, the handle is what ties the passkey to an account. */
+        if (handle == null ? flow.allowed.isEmpty() : handle != stored.userHandle) {
+            throw errors.AuthError("user_mismatch", "the passkey belongs to a different user");
+        }
+        if (!flow.userHandle.isEmpty() && flow.userHandle != stored.userHandle) {
+            throw errors.AuthError("user_mismatch", "the passkey belongs to a different user");
+        }
+        bytes clientHash = this._checkClient(binary(answer, "clientDataJSON"), "webauthn.get", flow);
+        bytes raw = binary(answer, "authenticatorData");
+        let data = authdata.AuthenticatorData(raw);
+        this._checkAuthenticator(data, flow);
+        if (data.backupEligible != stored.backupEligible) {
+            throw errors.AuthError("credential_mismatch", "the passkey's backup type has changed");
+        }
+        ?bytes keyBytes = support.decodeBase64Url(stored.publicKey);
+        if (keyBytes == null) {
+            throw errors.AuthError("invalid_key", "the stored public key is not valid");
+        }
+        if (!cose.decode(keyBytes).verify(bytes.concat(raw, clientHash), binary(answer, "signature"))) {
+            throw errors.AuthError("bad_signature", "the passkey's signature is wrong");
+        }
+        bool regressed = (data.signCount > 0 || stored.signCount > 0) && data.signCount <= stored.signCount;
+        if (regressed && this.rejectSignCountRegression) {
+            throw errors.AuthError("sign_count_regressed", "the passkey may have been copied");
+        }
+        let updated = stored.toDict();
+        updated["signCount"] = data.signCount > stored.signCount ? data.signCount : stored.signCount;
+        updated["backedUp"] = data.backedUp;
+        updated["userVerified"] = stored.userVerified || data.userVerified;
+        return Authentication(Credential(updated), data.userVerified, regressed);
+    }
+}

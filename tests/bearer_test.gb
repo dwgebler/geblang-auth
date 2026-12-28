@@ -1,0 +1,120 @@
+import gebauth.bearer as bearer;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.tests.base as base;
+import gebauth.tests.mock as mock;
+
+func verifier(mock.MockProvider idp, dict<string, any> extra = {}): bearer.JwtVerifier {
+    dict<string, any> opts = {
+        "issuer": idp.issuer,
+        "audience": "https://api.example",
+        "jwksUri": idp.issuer + "/jwks",
+        "transport": idp,
+        "clock": idp.clock(),
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return bearer.JwtVerifier(opts);
+}
+
+func accessClaims(mock.MockProvider idp): dict<string, any> {
+    return {
+        "iss": idp.issuer,
+        "sub": "user-1",
+        "aud": "https://api.example",
+        "client_id": "app",
+        "scope": "read write",
+        "iat": idp.now,
+        "exp": idp.now + 60,
+    };
+}
+
+class BearerTest extends base.AuthTest {
+    @test
+    func readsTheAuthorizationHeader(): void {
+        this.assertEquals("abc", bearer.tokenFrom("Bearer abc"));
+        this.assertEquals("abc", bearer.tokenFrom("bearer  abc"));
+        for (value in [null, "", "Bearer", "Bearer ", "Basic abc", "Bearer a b"]) {
+            this.assertNull(bearer.tokenFrom(value));
+        }
+    }
+
+    @test
+    func acceptsAccessTokens(): void {
+        let idp = mock.MockProvider();
+        let access = verifier(idp).verify(idp.sign(accessClaims(idp), {"typ": "at+jwt"}));
+        this.assertEquals("user-1", access.subject);
+        this.assertEquals("app", access.clientId);
+        access.requireScopes(["read", "write"]);
+        this.refuses("insufficient_scope", func(): any {
+            access.requireScopes(["admin"]);
+            return null;
+        });
+    }
+
+    @test
+    func refusesEverythingElse(): void {
+        let idp = mock.MockProvider();
+        let v = verifier(idp);
+        let loose = verifier(idp, {"requireType": false});
+        this.refuses(
+            "unsupported_token",
+            func(): any { return v.verify(idp.sign(accessClaims(idp), {"typ": "JWT"})); }
+        );
+        loose.verify(idp.sign(accessClaims(idp)));
+        let cases = [
+            ["audience_mismatch", "aud", "client-1"],
+            ["issuer_mismatch", "iss", "https://evil.example"],
+            ["token_expired", "exp", idp.now - 30],
+            ["unsupported_token", "nonce", "n"],
+            ["invalid_claim", "sub", ""],
+        ];
+        for (item in cases) {
+            let claims = accessClaims(idp);
+            claims[item[1] as string] = item[2];
+            this.refuses(item[0] as string, func(): any { return loose.verify(idp.sign(claims)); });
+        }
+    }
+
+    @test
+    func introspectionChecksActivityExpiryAndAudience(): void {
+        let idp = mock.MockProvider();
+        let client = oauth2.Client({
+            "clientId": "api",
+            "clientSecret": "s",
+            "introspectionEndpoint": idp.issuer + "/introspect",
+            "transport": idp,
+            "clock": idp.clock(),
+        });
+        let v = bearer.IntrospectionVerifier(client, "https://api.example");
+        let set = func(dict<string, any> body): void {
+            idp.reply(idp.issuer + "/introspect", 200, body);
+        };
+        set({"active": true, "aud": ["https://api.example"], "scope": "read"});
+        let access = v.verify("t");
+        this.assertEquals(["read"], access.scopes);
+        this.assertEquals("", access.subject);
+        set({"active": false});
+        this.refuses("invalid_token", func(): any { return v.verify("t"); });
+        set({"active": true, "aud": "other"});
+        this.refuses("audience_mismatch", func(): any { return v.verify("t"); });
+        set({"active": true});
+        this.refuses("audience_mismatch", func(): any { return v.verify("t"); });
+        set({"active": true, "aud": "https://api.example", "exp": idp.now});
+        this.refuses("token_expired", func(): any { return v.verify("t"); });
+    }
+
+    @test
+    func challenges(): void {
+        this.assertEquals("Bearer", bearer.challenge());
+        this.assertEquals(
+            "Bearer error=\"invalid_token\"",
+            bearer.challenge(errors.AuthError("token_expired", "x"))
+        );
+        this.assertEquals(
+            "Bearer error=\"insufficient_scope\", scope=\"a b\"",
+            bearer.challenge(errors.AuthError("insufficient_scope", "x"), ["a", "b"])
+        );
+    }
+}

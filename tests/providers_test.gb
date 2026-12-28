@@ -1,0 +1,139 @@
+import crypt;
+import gebauth.oidc as oidc;
+import gebauth.providers as providers;
+import gebauth.tests.base as base;
+import gebauth.tests.mock as mock;
+
+const string TENANT = "11111111-2222-3333-4444-555555555555";
+
+func settings(mock.MockProvider idp, dict<string, any> extra = {}): dict<string, any> {
+    dict<string, any> out = {
+        "clientId": "client-1",
+        "clientSecret": "secret",
+        "redirectUri": "https://app.example/callback",
+        "transport": idp,
+        "clock": idp.clock(),
+    };
+    for (name, value in extra) {
+        out[name] = value;
+    }
+    return out;
+}
+
+func microsoft(mock.MockProvider idp, dict<string, any> extra = {}): oidc.Client {
+    let config = idp.configuration();
+    config["issuer"] = "https://login.microsoftonline.com/{tenantid}/v2.0";
+    idp.reply(
+        "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration",
+        200,
+        config
+    );
+    return providers.microsoft("common", settings(idp, extra));
+}
+
+class ProvidersTest extends base.AuthTest {
+    @test
+    func microsoftTiesTheIssuerToTheTenant(): void {
+        let idp = mock.MockProvider();
+        let c = microsoft(idp);
+        idp.claims = {"tid": TENANT, "iss": "https://login.microsoftonline.com/${TENANT}/v2.0"};
+        this.assertEquals("user-1", c.verifyIdToken(idp.sign(idp.idClaims()))["sub"]);
+        idp.claims = {"tid": TENANT, "iss": "https://login.microsoftonline.com/other/v2.0"};
+        this.refuses(
+            "issuer_mismatch",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims())); }
+        );
+        idp.claims = {"tid": "evil/x", "iss": "https://login.microsoftonline.com/evil/x/v2.0"};
+        this.refuses(
+            "issuer_mismatch",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims())); }
+        );
+        idp.claims = {"iss": "https://login.microsoftonline.com/${TENANT}/v2.0"};
+        this.refuses(
+            "invalid_claim",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims())); }
+        );
+    }
+
+    @test
+    func microsoftCanLimitTenants(): void {
+        let idp = mock.MockProvider();
+        let c = microsoft(idp, {"allowedTenants": ["99999999-2222-3333-4444-555555555555"]});
+        idp.claims = {"tid": TENANT, "iss": "https://login.microsoftonline.com/${TENANT}/v2.0"};
+        this.refuses(
+            "tenant_not_allowed",
+            func(): any { return c.verifyIdToken(idp.sign(idp.idClaims())); }
+        );
+        this.assertThrowsOf(
+            func(): any { return providers.microsoft("contoso/../x", settings(idp)); },
+            "ValueError"
+        );
+    }
+
+    @test
+    func appleSignsAFreshSecretAndAsksForAFormPost(): void {
+        let idp = mock.MockProvider();
+        idp.issuer = "https://appleid.apple.com";
+        string key = crypt.generateEcKey();
+        let opts = settings(idp, {"teamId": "TEAM", "keyId": "KEY", "privateKey": key});
+        opts.remove("clientSecret");
+        let c = providers.apple(opts);
+        let start = c.begin();
+        this.assertEquals("form_post", mock.query(start.url)["response_mode"]);
+        idp.nonce = start.flow.nonce as string;
+        c.finish(start.flow, {"state": start.flow.state, "code": "x"});
+        let sent = idp.requests.filter(func(dict<string, any> r): bool { return r["url"] == "https://appleid.apple.com/token"; })[0];
+        string secret = sent["form"]["client_secret"] as string;
+        let claims = crypt.jwtVerify(secret, crypt.publicKey(key), {
+            "now": idp.now,
+            "issuer": "TEAM",
+            "audience": "https://appleid.apple.com",
+        });
+        this.assertNotNull(claims);
+        this.assertEquals("client-1", claims["sub"]);
+    }
+
+    @test
+    func appleNameHandlesUntrustedInput(): void {
+        this.assertEquals(
+            "Ada Lovelace",
+            providers.appleName({"user": '{"name":{"firstName":"Ada","lastName":"Lovelace"}}'})
+        );
+        for (bad in [{}, {"user": "junk"}, {"user": "[]"}, {"user": '{"name":5}'}, {"user": '{"name":{"firstName":5}}'}]) {
+            this.assertNull(providers.appleName(bad as dict<string, any>));
+        }
+    }
+
+    @test
+    func githubUsesTheNumericIdAndVerifiedEmail(): void {
+        let idp = mock.MockProvider();
+        idp.reply("https://github.com/login/oauth/access_token", 200, {
+            "access_token": "gh",
+            "token_type": "bearer",
+            "scope": "read:user",
+        });
+        idp.reply("https://api.github.com/user", 200, {
+            "id": 42,
+            "login": "ada",
+            "name": null,
+            "email": "typed@example.com",
+        });
+        idp.reply("https://api.github.com/user/emails", 200, [
+            {"email": "other@example.com", "primary": false, "verified": true},
+            {"email": "ada@example.com", "primary": true, "verified": true},
+        ]);
+        let gh = providers.github(settings(idp));
+        let start = gh.begin();
+        let done = gh.finish(start.flow, {"state": start.flow.state, "code": "x"});
+        this.assertEquals("42", done.subject);
+        this.assertEquals("ada", done.claims["name"]);
+        this.assertEquals("ada@example.com", done.verifiedEmail());
+        idp.reply("https://api.github.com/user/emails", 200, [
+            {"email": "ada@example.com", "primary": true, "verified": false},
+        ]);
+        let again = gh.begin();
+        this.assertNull(
+            gh.finish(again.flow, {"state": again.flow.state, "code": "x"}).verifiedEmail()
+        );
+    }
+}

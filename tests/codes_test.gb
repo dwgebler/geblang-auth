@@ -1,0 +1,107 @@
+import bytes;
+import encoding;
+import gebauth.otp as otp;
+import gebauth.recovery as recovery;
+import gebauth.tests.base as base;
+
+func secretOf(string text): string {
+    return encoding.base32Encode(bytes.fromString(text));
+}
+
+class CodesTest extends base.AuthTest {
+    @test
+    func hotpMatchesRfc4226(): void {
+        let codes = [
+            "755224",
+            "287082",
+            "359152",
+            "969429",
+            "338314",
+            "254676",
+            "287922",
+            "162583",
+            "399871",
+            "520489",
+        ];
+        string secret = secretOf("12345678901234567890");
+        for (i in 0..9) {
+            this.assertEquals(codes[i], otp.hotp(secret, i));
+        }
+    }
+
+    @test
+    func totpMatchesRfc6238(): void {
+        string digits = "1234567890";
+        let cases = [
+            ["SHA1", 20, ["94287082", "07081804", "14050471", "89005924", "69279037", "65353130"]],
+            ["SHA256", 32, ["46119246", "68084774", "67062674", "91819424", "90698825", "77737706"]],
+            ["SHA512", 64, ["90693936", "25091201", "99943326", "93441116", "38618901", "47863826"]],
+        ];
+        let times = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000];
+        for (item in cases) {
+            string secret = secretOf(digits.repeat(7).substring(0, item[1] as int));
+            let options = otp.OtpOptions(item[0] as string, 8);
+            for (i in 0..5) {
+                this.assertEquals(item[2][i], otp.totp(secret, times[i], options));
+            }
+        }
+    }
+
+    @test
+    func totpAllowsDriftButNotReplay(): void {
+        string secret = otp.generateSecret();
+        int now = 1800000000;
+        int step = now // 30;
+        this.assertEquals(step, otp.verifyTotp(secret, otp.totp(secret, now), now));
+        this.assertEquals(step - 1, otp.verifyTotp(secret, otp.totp(secret, now - 30), now));
+        this.assertEquals(step + 1, otp.verifyTotp(secret, otp.totp(secret, now + 30), now));
+        this.assertNull(otp.verifyTotp(secret, otp.totp(secret, now - 60), now));
+        this.assertNull(otp.verifyTotp(secret, otp.totp(secret, now), now, step));
+        this.assertNull(otp.verifyTotp(secret, otp.totp(secret, now - 30), now, step));
+        string spaced = otp.totp(secret, now);
+        this.assertEquals(
+            step,
+            otp.verifyTotp(secret, spaced.substring(0, 3) + " " + spaced.substring(3), now)
+        );
+        for (bad in ["", "12345", "1234567", "abcdef"]) {
+            this.assertNull(otp.verifyTotp(secret, bad, now));
+        }
+    }
+
+    @test
+    func hotpMovesTheCounterForward(): void {
+        string secret = otp.generateSecret();
+        this.assertEquals(4, otp.verifyHotp(secret, otp.hotp(secret, 3), 1));
+        this.assertNull(otp.verifyHotp(secret, otp.hotp(secret, 3), 4));
+        this.assertNull(otp.verifyHotp(secret, otp.hotp(secret, 9), 1));
+    }
+
+    @test
+    func setupUriIsEscaped(): void {
+        string uri = otp.totpUri("ABC234", "My App", "ada+x@example.com");
+        this.assertEquals(
+            "otpauth://totp/My%20App:ada%2Bx%40example.com?secret=ABC234&issuer=My%20App&algorithm=SHA1&digits=6&period=30",
+            uri
+        );
+        this.assertThrowsOf(func(): any { return otp.totpUri("A", "a:b", "c"); }, "ValueError");
+        this.assertThrowsOf(func(): any { return otp.hotp("not base32!", 1); }, "ValueError");
+        this.assertEquals(32, otp.generateSecret().length());
+    }
+
+    @test
+    func recoveryCodes(): void {
+        string key = "0123456789abcdef0123456789abcdef";
+        let made = recovery.generate(key, "user-1");
+        this.assertEquals(10, made.codes.unique().length());
+        this.assertEquals(17, made.codes[0].length());
+        this.assertFalse(made.hashes.contains(made.codes[0]));
+        this.assertEquals(made.hashes[3], recovery.find(key, "user-1", made.codes[3], made.hashes));
+        this.assertEquals(
+            made.hashes[3],
+            recovery.find(key, "user-1", made.codes[3].lower().replace("-", " "), made.hashes)
+        );
+        this.assertNull(recovery.find(key, "user-2", made.codes[3], made.hashes));
+        this.assertNull(recovery.find(key, "user-1", "AAAAA-AAAAA-AAAAA", made.hashes));
+        this.assertThrowsOf(func(): any { return recovery.generate("short", "u"); }, "ValueError");
+    }
+}

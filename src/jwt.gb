@@ -1,0 +1,105 @@
+module gebauth.jwt;
+import crypt;
+import gebauth.errors as errors;
+import gebauth.support as support;
+
+/** Signature algorithms accepted from public keys. PS256 needs support in crypt first. */
+export const list<string> PUBLIC_KEY_ALGS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA"];
+
+const dict<string, string> KEY_TYPES = {"RS": "RSA", "ES": "EC", "Ed": "OKP"};
+
+/** A token's header, unverified. Throws `malformed_token`, or `unsupported_token` for critical headers. */
+export func header(string token): dict<string, any> {
+    list<string> parts = token.split(".");
+    if (parts.length() != 3) {
+        throw errors.AuthError("malformed_token", "the token is not a signed JWT");
+    }
+    ?bytes raw = support.decodeBase64Url(parts[0]);
+    ?dict<string, any> head = raw != null && raw.isUtf8() ? support.parseObject(raw.toString()) : null;
+    if (head == null || !((head["alg"] ?? null) instanceof string)) {
+        throw errors.AuthError("malformed_token", "the token header is not valid");
+    }
+    if (head.contains("crit")) {
+        /* RFC 7515 4.1.11: refuse extensions we do not implement, and we implement none. */
+        throw errors.AuthError("unsupported_token", "the token uses an unsupported critical header");
+    }
+    return head;
+}
+
+/** Whether a JWK can check signatures made with `alg` under `kid`. */
+func fits(any candidate, string alg, any kid): bool {
+    if (!(candidate instanceof dict)) {
+        return false;
+    }
+    let key = candidate as dict<string, any>;
+    if ((key["kty"] ?? null) != KEY_TYPES[alg.substring(0, 2)]) {
+        return false;
+    }
+    if ((key["use"] ?? "sig") != "sig" || (key["alg"] ?? alg) != alg) {
+        return false;
+    }
+    if (kid != null && (key["kid"] ?? null) != kid) {
+        return false;
+    }
+    if (key["kty"] == "RSA") {
+        /* Refuse RSA keys under 2048 bits. */
+        ?bytes modulus = support.decodeBase64Url(key["n"] ?? null);
+        return modulus != null && modulus.length() >= 256;
+    }
+    return true;
+}
+
+/** The keys in a JWKS document that could have signed a token with this header. */
+export func candidates(dict<string, any> jwks, dict<string, any> head): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    let keys = jwks["keys"] ?? null;
+    string alg = head["alg"] as string;
+    if (!(keys instanceof list) || !PUBLIC_KEY_ALGS.contains(alg)) {
+        return out;
+    }
+    for (key in keys as list<any>) {
+        if (fits(key, alg, head["kid"] ?? null)) {
+            out.push(key as dict<string, any>);
+        }
+    }
+    return out;
+}
+
+/**
+ * Verifies one token and returns its claims. `key` is a JWK, or a string
+ * secret for the HS family. `checks` takes the jwtVerifyDetailed options.
+ */
+export func verifyWith(string token, any key, string alg, dict<string, any> checks): dict<string, any> {
+    let opts = checks.copy();
+    opts["allowedAlgs"] = [alg];
+    let result = crypt.jwtVerifyDetailed(token, key, opts) as dict<string, any>;
+    if (result["valid"] == true) {
+        return result["payload"] as dict<string, any>;
+    }
+    string reason = "${result["reason"]}";
+    throw errors.AuthError(match (reason) {
+        case "expired" => "token_expired";
+        case "not_yet_valid" => "token_not_yet_valid";
+        case "invalid_issuer" => "issuer_mismatch";
+        case "invalid_audience" => "audience_mismatch";
+        case "invalid_claim" => "invalid_claim";
+        case "malformed" => "malformed_token";
+        default => "bad_signature";
+    }, "the token was refused: ${reason}");
+}
+
+export func stringClaim(dict<string, any> claims, string name): string {
+    let value = claims[name] ?? null;
+    if (!(value instanceof string) || (value as string).isEmpty()) {
+        throw errors.AuthError("invalid_claim", "the token has no usable ${name} claim");
+    }
+    return value as string;
+}
+
+export func timeClaim(dict<string, any> claims, string name): int {
+    ?int value = support.wholeNumber(claims[name] ?? null);
+    if (value == null) {
+        throw errors.AuthError("invalid_claim", "the token has no usable ${name} claim");
+    }
+    return value;
+}

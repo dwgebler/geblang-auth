@@ -1,0 +1,59 @@
+module gebauth.webauthn.authdata;
+import bytes;
+import gebauth.errors as errors;
+import gebauth.webauthn.cbor as cbor;
+
+/** Authenticator data: what the authenticator itself asserts and signs. */
+export class AuthenticatorData {
+    bytes raw;
+    bytes rpIdHash;
+    bool userPresent;
+    bool userVerified;
+    bool backupEligible;
+    bool backedUp;
+    int signCount;
+    /** Present only at registration. */
+    ?bytes aaguid;
+    ?bytes credentialId;
+    /** The public key exactly as sent, in COSE form. */
+    ?bytes publicKey;
+    dict<any, any> extensions;
+
+    func AuthenticatorData(bytes raw) {
+        let reader = cbor.Reader(raw);
+        this.raw = raw;
+        this.rpIdHash = reader.take(32);
+        int flags = reader.number(1);
+        this.userPresent = flags % 2 == 1;
+        this.userVerified = flags // 4 % 2 == 1;
+        this.backupEligible = flags // 8 % 2 == 1;
+        this.backedUp = flags // 16 % 2 == 1;
+        this.signCount = reader.number(4);
+        this.aaguid = null;
+        this.credentialId = null;
+        this.publicKey = null;
+        this.extensions = {};
+        if (flags // 64 % 2 == 1) {
+            this.aaguid = reader.take(16);
+            this.credentialId = reader.take(reader.number(2));
+            int start = reader.position;
+            reader.readMap();
+            this.publicKey = raw.slice(start, reader.position);
+        }
+        if (flags // 128 % 2 == 1) {
+            this.extensions = reader.readMap();
+        }
+        if (!reader.atEnd()) {
+            throw errors.AuthError("malformed_response", "the authenticator data has unexpected content");
+        }
+        if (this.backedUp && !this.backupEligible) {
+            throw errors.AuthError("malformed_response", "the authenticator data has contradictory backup flags");
+        }
+    }
+}
+
+/** An AAGUID, which identifies the authenticator model, in its usual text form. */
+export func aaguidText(bytes raw): string {
+    string hex = raw.toHex();
+    return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}";
+}

@@ -1,0 +1,16 @@
+module gebauth.tests.base;
+import test;
+import gebauth.errors as errors;
+
+export class AuthTest extends test.Test {
+    /* Asserts that `action` throws an AuthError with this code. */
+    func refuses(string code, callable action): void {
+        string actual = "nothing thrown";
+        try {
+            action();
+        } catch (errors.AuthError e) {
+            actual = e.code;
+        }
+        this.assertEquals(code, actual);
+    }
+}

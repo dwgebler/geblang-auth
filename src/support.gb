@@ -1,0 +1,197 @@
+module gebauth.support;
+import bytes;
+import crypt;
+import datetime;
+import json;
+import secrets;
+import url;
+import gebauth.errors as errors;
+
+/* Shared helpers. Internal: not part of the supported API. */
+
+/** Rejects misspelled options, which could otherwise silently drop a check. */
+export func checkOptions(string label, dict<string, any> opts, list<string> allowed): void {
+    for (key in opts.keys()) {
+        if (!allowed.contains(key)) {
+            throw ValueError("${label}: unknown option \"${key}\"");
+        }
+    }
+}
+
+export func stringOption(string label, dict<string, any> opts, string name, string fallback = ""): string {
+    let value = opts[name] ?? null;
+    if (value == null) {
+        return fallback;
+    }
+    if (!(value instanceof string)) {
+        throw ValueError("${label}: ${name} must be a string");
+    }
+    return value as string;
+}
+
+export func requiredOption(string label, dict<string, any> opts, string name): string {
+    string value = stringOption(label, opts, name);
+    if (value.trim().isEmpty()) {
+        throw ValueError("${label}: ${name} is required");
+    }
+    return value;
+}
+
+export func intOption(string label, dict<string, any> opts, string name, int fallback, int minimum): int {
+    let value = opts[name] ?? null;
+    if (value == null) {
+        return fallback;
+    }
+    if (!(value instanceof int) || (value as int) < minimum) {
+        throw ValueError("${label}: ${name} must be an int of at least ${minimum}");
+    }
+    return value as int;
+}
+
+export func boolOption(string label, dict<string, any> opts, string name, bool fallback): bool {
+    let value = opts[name] ?? null;
+    if (value == null) {
+        return fallback;
+    }
+    if (!(value instanceof bool)) {
+        throw ValueError("${label}: ${name} must be a bool");
+    }
+    return value as bool;
+}
+
+export func stringsOption(string label, dict<string, any> opts, string name, list<string> fallback): list<string> {
+    let value = opts[name] ?? null;
+    if (value == null) {
+        return fallback.copy();
+    }
+    if (!(value instanceof list)) {
+        throw ValueError("${label}: ${name} must be a list of strings");
+    }
+    list<string> out = [];
+    for (item in value as list<any>) {
+        if (!(item instanceof string)) {
+            throw ValueError("${label}: ${name} must be a list of strings");
+        }
+        out.push(item as string);
+    }
+    return out;
+}
+
+export func dictOption(string label, dict<string, any> opts, string name): dict<string, any> {
+    let value = opts[name] ?? null;
+    if (value == null) {
+        return {};
+    }
+    if (!(value instanceof dict)) {
+        throw ValueError("${label}: ${name} must be a dict");
+    }
+    return value as dict<string, any>;
+}
+
+/** The `clock` option: a function returning Unix seconds. */
+export func clockOption(string label, dict<string, any> opts): callable {
+    let value = opts["clock"] ?? null;
+    if (value == null) {
+        return func(): int { return datetime.nowUnix() as int; };
+    }
+    if (!(value instanceof callable)) {
+        throw ValueError("${label}: clock must be a function returning Unix seconds");
+    }
+    return value as callable;
+}
+
+/** URL-safe random text. 32 bytes gives 256 bits and 43 characters. */
+export func randomToken(int size = 32): string {
+    return bytes.toBase64Url(secrets.randomBytes(size));
+}
+
+export func same(string a, string b): bool {
+    return secrets.constantTimeEqual(a, b);
+}
+
+export func sha256(any data): bytes {
+    return bytes.fromHex(crypt.sha256(data));
+}
+
+/** Strict unpadded base64url, or null. */
+export func decodeBase64Url(any text): ?bytes {
+    if (!(text instanceof string)) {
+        return null;
+    }
+    string s = text as string;
+    try {
+        bytes out = bytes.fromBase64Url(s);
+        /* One value has one spelling: no padding, stray bits or whitespace. */
+        return bytes.toBase64Url(out) == s ? out : null;
+    } catch (Error e) {
+        return null;
+    }
+}
+
+export func parseObject(string text): ?dict<string, any> {
+    try {
+        let value = json.parse(text);
+        return value instanceof dict ? value as dict<string, any> : null;
+    } catch (Error e) {
+        return null;
+    }
+}
+
+/** A whole number from JSON, where 1e3 parses as a decimal. Null when absent or not a number. */
+export func wholeNumber(any value): ?int {
+    if (value instanceof int) {
+        return value as int;
+    }
+    if (value instanceof decimal) {
+        return (value as decimal) as int;
+    }
+    return null;
+}
+
+/** application/x-www-form-urlencoded, skipping null values. */
+export func formEncode(dict<string, any> fields): string {
+    list<string> parts = [];
+    for (name, value in fields) {
+        if (value != null) {
+            parts.push(url.encode(name) + "=" + url.encode("${value}"));
+        }
+    }
+    return parts.join("&");
+}
+
+export func addQuery(string base, dict<string, any> fields): string {
+    return base + (base.contains("?") ? "&" : "?") + formEncode(fields);
+}
+
+export func isLoopback(string host): bool {
+    return ["localhost", "127.0.0.1", "::1"].contains(host.lower());
+}
+
+/** Endpoints must use https. Plain http is allowed on loopback, for development. */
+export func requireSecureUrl(string label, string value): string {
+    string scheme = "";
+    string host = "";
+    try {
+        let parsed = url.parse(value);
+        scheme = (parsed["scheme"] as string).lower();
+        host = parsed["host"] as string;
+    } catch (Error e) {
+        throw ValueError("${label} is not a valid URL");
+    }
+    if (host.isEmpty() || !(scheme == "https" || (scheme == "http" && isLoopback(host)))) {
+        throw ValueError("${label} must be an https URL");
+    }
+    return value;
+}
+
+/** A callback parameter. Repeated parameters are refused, as RFC 6749 requires. */
+export func singleParam(dict<string, any> params, string name): ?string {
+    let value = params[name] ?? null;
+    if (value == null) {
+        return null;
+    }
+    if (!(value instanceof string)) {
+        throw errors.AuthError("invalid_callback", "callback parameter ${name} must appear once");
+    }
+    return value as string;
+}

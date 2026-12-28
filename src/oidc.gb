@@ -1,0 +1,377 @@
+module gebauth.oidc;
+import bytes;
+import crypt;
+import gebauth.errors as errors;
+import gebauth.jwks as jwks;
+import gebauth.jwt as jwt;
+import gebauth.oauth2 as oauth2;
+import gebauth.support as support;
+import gebauth.transport as transport;
+
+const list<string> OIDC_OPTIONS = [
+    "jwksUri",
+    "userinfoEndpoint",
+    "endSessionEndpoint",
+    "issuerTemplate",
+    "allowedTenants",
+    "allowHs256",
+    "leewaySeconds",
+];
+
+const string LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout";
+
+/** A completed sign-in: the verified identity and the tokens. */
+export class Login {
+    /** The issuer that vouches for `subject`. */
+    string issuer;
+    /**
+     * The user's id at this issuer. Key accounts on `issuer` and `subject`
+     * together. Never link accounts by email address alone.
+     */
+    string subject;
+    dict<string, any> claims;
+    oauth2.TokenSet tokens;
+
+    func Login(string issuer, string subject, dict<string, any> claims, oauth2.TokenSet tokens) {
+        this.issuer = issuer;
+        this.subject = subject;
+        this.claims = claims;
+        this.tokens = tokens;
+    }
+
+    /** The email address, only when the provider says it is verified. */
+    func verifiedEmail(): ?string {
+        let email = this.claims["email"] ?? null;
+        let verified = this.claims["email_verified"] ?? null;
+        /* Apple sends the flag as text. */
+        bool ok = verified == true || verified == "true";
+        return ok && email instanceof string ? email as string : null;
+    }
+}
+
+/** A verified back-channel logout request: end the matching sessions. */
+export class LogoutNotice {
+    ?string subject;
+    ?string sessionId;
+    /** Remember this until `expiresAt` and ignore repeats. */
+    string tokenId;
+    int expiresAt;
+
+    func LogoutNotice(?string subject, ?string sessionId, string tokenId, int expiresAt) {
+        this.subject = subject;
+        this.sessionId = sessionId;
+        this.tokenId = tokenId;
+        this.expiresAt = expiresAt;
+    }
+}
+
+func textOf(dict<string, any> data, string name): ?string {
+    let value = data[name] ?? null;
+    return value instanceof string && !(value as string).isEmpty() ? value as string : null;
+}
+
+/** An OpenID Connect client. Create one with `discover`, or directly from known endpoints. */
+export class Client {
+    /** The underlying OAuth2 client, for refresh, revocation and other grants. */
+    oauth2.Client oauth;
+    string userinfoEndpoint;
+    string endSessionEndpoint;
+    string issuerTemplate;
+    list<string> allowedTenants;
+    bool allowHs256;
+    int leewaySeconds;
+    jwks.KeySet keys;
+
+    func Client(dict<string, any> opts) {
+        dict<string, any> base = opts.omit(OIDC_OPTIONS);
+        this.issuerTemplate = support.stringOption("oidc.Client", opts, "issuerTemplate");
+        if (this.issuerTemplate.isEmpty()) {
+            support.requiredOption("oidc.Client", opts, "issuer");
+        }
+        let scopes = support.stringsOption("oidc.Client", opts, "scopes", [
+            "openid",
+            "profile",
+            "email",
+        ]);
+        if (!scopes.contains("openid")) {
+            scopes.prepend("openid");
+        }
+        base["scopes"] = scopes;
+        this.oauth = oauth2.Client(base);
+        this.userinfoEndpoint = support.stringOption("oidc.Client", opts, "userinfoEndpoint");
+        this.endSessionEndpoint = support.stringOption("oidc.Client", opts, "endSessionEndpoint");
+        for (address in [this.userinfoEndpoint, this.endSessionEndpoint]) {
+            if (!address.isEmpty()) {
+                support.requireSecureUrl("oidc.Client: endpoint", address);
+            }
+        }
+        this.allowedTenants = support.stringsOption("oidc.Client", opts, "allowedTenants", []);
+        this.allowHs256 = support.boolOption("oidc.Client", opts, "allowHs256", false);
+        if (this.allowHs256 && !(this.oauth.clientSecret instanceof string)) {
+            throw ValueError("oidc.Client: allowHs256 needs a clientSecret");
+        }
+        this.leewaySeconds = support.intOption("oidc.Client", opts, "leewaySeconds", 60, 0);
+        this.keys = jwks.KeySet(support.requiredOption("oidc.Client", opts, "jwksUri"), {
+            "transport": this.oauth.carrier,
+            "clock": this.oauth.clock,
+        });
+    }
+
+    /** Starts a sign-in. Takes the options of `oauth2.Client.begin`, except `nonce`. */
+    func begin(dict<string, any> opts = {}): oauth2.Authorization {
+        support.checkOptions("begin", opts, ["scopes", "redirectUri", "maxAge", "params"]);
+        let withNonce = opts.copy();
+        withNonce["nonce"] = support.randomToken();
+        let scopes = support.stringsOption("begin", opts, "scopes", this.oauth.scopes);
+        if (!scopes.contains("openid")) {
+            scopes.prepend("openid");
+        }
+        withNonce["scopes"] = scopes;
+        return this.oauth.begin(withNonce);
+    }
+
+    /** Completes a sign-in: checks the callback, gets the tokens and verifies the ID token. */
+    func finish(oauth2.Flow flow, dict<string, any> params): Login {
+        if (flow.nonce == null) {
+            throw errors.AuthError("invalid_flow", "the stored sign-in flow has no nonce");
+        }
+        let tokens = this.oauth.finish(flow, params);
+        if (tokens.idToken == null) {
+            throw errors.AuthError("invalid_response", "the provider returned no ID token");
+        }
+        let claims = this.verifyIdToken(tokens.idToken as string, {
+            "nonce": flow.nonce,
+            "maxAge": flow.maxAge,
+            "accessToken": tokens.accessToken,
+        });
+        return Login(claims["iss"] as string, claims["sub"] as string, claims, tokens);
+    }
+
+    /* Checks the signature, issuer, audience and time limits shared by ID and logout tokens. */
+    func _verify(string token): dict<string, any> {
+        dict<string, any> checks = {
+            "audience": this.oauth.clientId,
+            "leewaySeconds": this.leewaySeconds,
+            "now": this.oauth.now(),
+        };
+        if (this.issuerTemplate.isEmpty()) {
+            checks["issuer"] = this.oauth.issuer;
+        }
+        dict<string, any> claims = {};
+        if (this.allowHs256 && jwt.header(token)["alg"] == "HS256") {
+            claims = jwt.verifyWith(token, this.oauth.clientSecret, "HS256", checks);
+        } else {
+            claims = this.keys.verify(token, checks);
+        }
+        if (!this.issuerTemplate.isEmpty()) {
+            this._checkTenant(claims);
+        }
+        int now = this.oauth.now();
+        jwt.timeClaim(claims, "exp");
+        if (jwt.timeClaim(claims, "iat") > now + this.leewaySeconds) {
+            throw errors.AuthError("token_not_yet_valid", "the token was issued in the future");
+        }
+        return claims;
+    }
+
+    /* Microsoft's shared endpoints put the user's tenant in the issuer, so it is rebuilt from a checked tid. */
+    func _checkTenant(dict<string, any> claims): void {
+        string tenant = jwt.stringClaim(claims, "tid").lower();
+        if (!tenant.isUuid() || jwt.stringClaim(claims, "iss") != this.issuerTemplate.replace("{tenantid}", tenant)) {
+            throw errors.AuthError("issuer_mismatch", "the token came from a different issuer");
+        }
+        if (!this.allowedTenants.isEmpty() && !this.allowedTenants.contains(tenant)) {
+            throw errors.AuthError("tenant_not_allowed", "the user's organisation is not allowed");
+        }
+    }
+
+    /**
+     * Verifies an ID token and returns its claims. `expected` may hold
+     * `nonce`, `maxAge` and `accessToken`, each checked when present.
+     */
+    func verifyIdToken(string idToken, dict<string, any> expected = {}): dict<string, any> {
+        support.checkOptions("verifyIdToken", expected, ["nonce", "maxAge", "accessToken"]);
+        let claims = this._verify(idToken);
+        jwt.stringClaim(claims, "sub");
+        let azp = claims["azp"] ?? null;
+        let audience = claims["aud"];
+        if (azp == null ? (audience instanceof list && (audience as list<any>).length() > 1) : azp != this.oauth.clientId) {
+            throw errors.AuthError("audience_mismatch", "the ID token was issued to a different client");
+        }
+        let events = claims["events"] ?? null;
+        if (events instanceof dict && (events as dict<string, any>).contains(LOGOUT_EVENT)) {
+            throw errors.AuthError("invalid_claim", "a logout token is not an ID token");
+        }
+        let nonce = expected["nonce"] ?? null;
+        if (nonce != null) {
+            let actual = claims["nonce"] ?? null;
+            if (!(actual instanceof string) || !support.same(actual as string, nonce as string)) {
+                throw errors.AuthError("nonce_mismatch", "the ID token does not belong to this sign-in");
+            }
+        }
+        ?int maxAge = support.wholeNumber(expected["maxAge"] ?? null);
+        if (maxAge != null && this.oauth.now() > jwt.timeClaim(claims, "auth_time") + maxAge + this.leewaySeconds) {
+            throw errors.AuthError("login_too_old", "the user must sign in again");
+        }
+        let accessToken = expected["accessToken"] ?? null;
+        let hash = claims["at_hash"] ?? null;
+        if (accessToken != null && hash != null) {
+            ?string wanted = accessTokenHash(
+                jwt.header(idToken)["alg"] as string,
+                accessToken as string
+            );
+            if (wanted != null && (!(hash instanceof string) || !support.same(hash as string, wanted))) {
+                throw errors.AuthError("access_token_mismatch", "the access token does not match the ID token");
+            }
+        }
+        return claims;
+    }
+
+    /** Fetches the user's profile. `subject` must come from the verified ID token. */
+    func userinfo(string accessToken, string subject): dict<string, any> {
+        if (this.userinfoEndpoint.isEmpty()) {
+            throw errors.AuthError("unsupported", "no userinfo endpoint is configured");
+        }
+        let data = fetchObject(this.oauth.carrier, this.userinfoEndpoint, accessToken);
+        if (textOf(data, "sub") != subject) {
+            throw errors.AuthError("subject_mismatch", "the profile belongs to a different user");
+        }
+        return data;
+    }
+
+    /** Where to send the user to end their session at the provider too. */
+    func logoutUrl(dict<string, any> opts = {}): string {
+        support.checkOptions("logoutUrl", opts, ["idToken", "returnTo", "state"]);
+        if (this.endSessionEndpoint.isEmpty()) {
+            throw errors.AuthError("unsupported", "the provider has no logout endpoint");
+        }
+        return support.addQuery(this.endSessionEndpoint, {
+            "client_id": this.oauth.clientId,
+            "id_token_hint": opts["idToken"] ?? null,
+            "post_logout_redirect_uri": opts["returnTo"] ?? null,
+            "state": opts["state"] ?? null,
+        });
+    }
+
+    /** Verifies the `logout_token` a provider posts to a back-channel logout endpoint. */
+    func verifyLogoutToken(string token): LogoutNotice {
+        let claims = this._verify(token);
+        let events = claims["events"] ?? null;
+        let event = events instanceof dict ? (events as dict<string, any>)[LOGOUT_EVENT] ?? null : null;
+        if (!(event instanceof dict)) {
+            throw errors.AuthError("invalid_claim", "the token is not a logout token");
+        }
+        if (claims.contains("nonce")) {
+            /* Required by the specification, so an ID token cannot pass as a logout token. */
+            throw errors.AuthError("invalid_claim", "a logout token must not have a nonce");
+        }
+        ?string subject = textOf(claims, "sub");
+        ?string session = textOf(claims, "sid");
+        if (subject == null && session == null) {
+            throw errors.AuthError("invalid_claim", "the logout token names no user or session");
+        }
+        return LogoutNotice(
+            subject,
+            session,
+            jwt.stringClaim(claims, "jti"),
+            jwt.timeClaim(claims, "exp")
+        );
+    }
+}
+
+/* OIDC Core 3.1.3.6: the left half of the hash used by the ID token's algorithm. */
+func accessTokenHash(string alg, string accessToken): ?string {
+    if (alg.endsWith("256")) {
+        return bytes.toBase64Url(support.sha256(accessToken).slice(0, 16));
+    }
+    if (alg.endsWith("512") || alg == "EdDSA") {
+        return bytes.toBase64Url(bytes.fromHex(crypt.sha512(accessToken)).slice(0, 32));
+    }
+    /* crypt has no SHA-384. The check is optional in the code flow, where tokens arrive over TLS. */
+    return null;
+}
+
+/** GETs a JSON object with a bearer token. */
+export func fetchObject(transport.Transport carrier, string address, string accessToken): dict<string, any> {
+    let reply = carrier.send(
+        "GET",
+        address,
+        {
+            "Accept": "application/json",
+            "Authorization": "Bearer " + accessToken,
+        },
+        ""
+    );
+    let data = reply.object();
+    if (!reply.isOk() || data == null) {
+        throw errors.AuthError("invalid_response", "the provider's profile response could not be read");
+    }
+    return data;
+}
+
+/**
+ * Reads the provider's published configuration and returns a client for
+ * it. `opts` takes `clientId`, `clientSecret`, `redirectUri` and the other
+ * client options, which override what was discovered. Makes a request, so
+ * call it once at startup and share the client.
+ */
+export func discover(string issuer, dict<string, any> opts): Client {
+    support.requireSecureUrl("discover: issuer", issuer);
+    string base = issuer.endsWith("/") ? issuer.substring(0, issuer.length() - 1) : issuer;
+    let carrier = transport.transportOption("discover", opts);
+    let reply = carrier.send(
+        "GET",
+        base + "/.well-known/openid-configuration",
+        {"Accept": "application/json"},
+        ""
+    );
+    let found = reply.object();
+    if (!reply.isOk() || found == null) {
+        throw errors.AuthError("discovery_failed", "the provider's configuration could not be read");
+    }
+    string expected = support.stringOption("discover", opts, "issuerTemplate", issuer);
+    if ((found["issuer"] ?? null) != expected) {
+        throw errors.AuthError("issuer_mismatch", "the provider's configuration names a different issuer");
+    }
+    dict<string, any> merged = {"issuer": issuer, "transport": carrier};
+    let fields = {
+        "authorizationEndpoint": "authorization_endpoint",
+        "tokenEndpoint": "token_endpoint",
+        "revocationEndpoint": "revocation_endpoint",
+        "introspectionEndpoint": "introspection_endpoint",
+        "deviceAuthorizationEndpoint": "device_authorization_endpoint",
+        "userinfoEndpoint": "userinfo_endpoint",
+        "endSessionEndpoint": "end_session_endpoint",
+        "jwksUri": "jwks_uri",
+    };
+    for (option, field in fields) {
+        ?string value = textOf(found, field);
+        if (value != null) {
+            merged[option] = value;
+        }
+    }
+    if ((found["require_pushed_authorization_requests"] ?? null) == true) {
+        merged["pushedAuthorizationEndpoint"] = textOf(
+            found,
+            "pushed_authorization_request_endpoint"
+        );
+    }
+    if ((found["authorization_response_iss_parameter_supported"] ?? null) == true) {
+        merged["requireIssuer"] = true;
+    }
+    let methods = found["token_endpoint_auth_methods_supported"] ?? null;
+    if ((opts["clientSecret"] ?? null) != null && methods instanceof list) {
+        let offered = methods as list<any>;
+        if (!offered.contains("client_secret_basic") && offered.contains("client_secret_post")) {
+            merged["authMethod"] = "post";
+        }
+    }
+    for (name, value in opts) {
+        merged[name] = value;
+    }
+    if (opts.contains("issuerTemplate")) {
+        merged["issuer"] = "";
+        merged["requireIssuer"] = false;
+    }
+    return Client(merged);
+}

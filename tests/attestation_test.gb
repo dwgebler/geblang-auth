@@ -1,0 +1,441 @@
+import bytes;
+import crypt;
+import io;
+import json;
+import path;
+import gebauth.tests.authenticator as device;
+import gebauth.tests.base as base;
+import gebauth.webauthn as webauthn;
+import gebauth.webauthn.attestation as attestation;
+import gebauth.webauthn.cbor as cbor;
+import gebauth.webauthn.metadata as metadata;
+
+const int NOW = 1800000000;
+
+func load(): dict<string, any> {
+    for (at in ["tests/fixtures", "fixtures"]) {
+        string file = path.join(at, "webauthn-vectors.json");
+        if (io.exists(file)) {
+            return json.parse(io.readText(file)) as dict<string, any>;
+        }
+    }
+    throw RuntimeError("run the tests from the package directory");
+}
+
+func b64(any hex): string {
+    return bytes.toBase64Url(bytes.fromHex(hex as string));
+}
+
+func party(dict<string, any> extra = {}): webauthn.RelyingParty {
+    dict<string, any> opts = {
+        "id": "example.org",
+        "name": "Vectors",
+        "origins": ["https://example.org"],
+        "topOrigins": ["https://example.com"],
+        "algorithms": [-7, -8, -35, -36, -257],
+        "attestation": "direct",
+        "attestationRoots": [attestation.toPem(bytes.fromHex(load()["rootCertificate"] as string))],
+        "clock": func(): int { return NOW; },
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return webauthn.RelyingParty(opts);
+}
+
+func flow(string kind, any challenge): webauthn.Flow {
+    return webauthn.Flow({
+        "kind": kind,
+        "challenge": b64(challenge),
+        "verification": "preferred",
+        "userHandle": "dQ",
+        "allowed": [],
+        "expiresAt": NOW + 1,
+    });
+}
+
+func registration(dict<string, any> item): dict<string, any> {
+    let r = item["registration"] as dict<string, any>;
+    string id = b64(item["credentialId"]);
+    return {
+        "id": id,
+        "rawId": id,
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": b64(r["clientDataJSON"]),
+            "attestationObject": b64(r["attestationObject"]),
+        },
+    };
+}
+
+func named(string text): dict<string, any> {
+    for (item in load()["cases"] as list<any>) {
+        if ((item["name"] as string).contains(text)) {
+            return item as dict<string, any>;
+        }
+    }
+    throw RuntimeError("no vector named ${text}");
+}
+
+/* The vector's registration with every occurrence of some bytes replaced. */
+func tampered(string name, string from, string to): callable {
+    let item = named(name);
+    let r = item["registration"] as dict<string, any>;
+    string object = r["attestationObject"] as string;
+    if (!object.contains(from)) {
+        throw RuntimeError("${name} does not contain ${from}");
+    }
+    r["attestationObject"] = object.replace(from, to);
+    return func(): any {
+        return party().finishRegistration(flow("registration", r["challenge"]), registration(item));
+    };
+}
+
+/* Just enough DER to write a certificate with any extension. */
+func der(int tag, list<bytes> parts): bytes {
+    bytes body = bytes.fromHex("");
+    for (part in parts) {
+        body = bytes.concat(body, part);
+    }
+    int n = body.length();
+    bytes size = n < 128 ? bytes.fromList([n]) : bytes.fromList([0x82, n // 256, n % 256]);
+    return bytes.concat(bytes.fromList([tag]), size, body);
+}
+
+func hex(string text): bytes {
+    return bytes.fromHex(text);
+}
+
+/* A packed attestation certificate for `key` that names an authenticator model. */
+func modelCertificate(string key, string aaguid): bytes {
+    let name = func(string oid, string value): bytes {
+        return der(0x31, [der(0x30, [hex(oid), der(0x0C, [bytes.fromString(value)])])]);
+    };
+    bytes subject = der(0x30, [
+        name("0603550406", "GB"),
+        name("060355040a", "Test"),
+        name("060355040b", "Authenticator Attestation"),
+        name("0603550403", "Test"),
+    ]);
+    bytes algorithm = hex("300a06082a8648ce3d040302");
+    bytes extension = der(0x30, [
+        hex("060b2b0601040182e51c010104"),
+        der(0x04, [der(0x04, [hex(aaguid)])]),
+    ]);
+    bytes body = der(0x30, [
+        hex("a003020102"),
+        hex("020101"),
+        algorithm,
+        subject,
+        der(0x30, [
+            der(0x17, [bytes.fromString("240101000000Z")]),
+            der(0x17, [bytes.fromString("490101000000Z")]),
+        ]),
+        subject,
+        bytes.fromBase64(crypt.publicKey(key).replaceRegex("-----[A-Z ]+-----|\\s", "")),
+        der(0xA3, [der(0x30, [extension])]),
+    ]);
+    return der(0x30, [body, algorithm, der(0x03, [hex("00"), crypt.sign("ES256", key, body)])]);
+}
+
+class AttestationTest extends base.AuthTest {
+    @test
+    func officialVectorsVerify(): void {
+        dict<string, string> formats = {};
+        for (entry in load()["cases"] as list<any>) {
+            let item = entry as dict<string, any>;
+            string name = item["name"] as string;
+            let r = item["registration"] as dict<string, any>;
+            let begin = flow("registration", r["challenge"]);
+            if (name.contains("Ed448")) {
+                /* Not supported by crypt, and not offered. */
+                this.refuses(
+                    "invalid_key",
+                    func(): any { return party().finishRegistration(begin, registration(item)); }
+                );
+                continue;
+            }
+            if (name.contains("\"crossOrigin\": true")) {
+                /* Framed by a site the browser did not name: refused by design. */
+                this.refuses(
+                    "origin_mismatch",
+                    func(): any { return party().finishRegistration(begin, registration(item)); }
+                );
+                continue;
+            }
+            let made = party().finishRegistration(begin, registration(item));
+            formats[name] = "${made.attestationFormat} ${made.attestationTrusted}";
+            let a = item["authentication"] as dict<string, any>;
+            let answer = {
+                "id": made.id,
+                "rawId": made.id,
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": b64(a["clientDataJSON"]),
+                    "authenticatorData": b64(a["authenticatorData"]),
+                    "signature": b64(a["signature"]),
+                    "userHandle": "dQ",
+                },
+            };
+            party().finishAuthentication(flow("authentication", a["challenge"]), answer, made);
+        }
+        this.assertEquals(
+            [
+                "none false",
+                "packed false",
+                "none false",
+                "none false",
+                "packed true",
+                "packed true",
+                "packed true",
+                "packed true",
+                "packed true",
+                /* The statement verifies, but crypt.verifyCertChain refuses the critical name extension TPM certificates need. */
+                "tpm false",
+                "android-key true",
+                "apple true",
+                "fido-u2f true",
+            ],
+            formats.values()
+        );
+    }
+
+    @test
+    func trustCanBeRequired(): void {
+        let item = named("Packed Attestation with ES256");
+        let begin = flow("registration", item["registration"]["challenge"]);
+        string other = crypt.generateSelfSignedCert({"subject": {"commonName": "Other"}})["cert"] as string;
+        this.assertFalse(
+            party({"attestationRoots": [other]}).finishRegistration(begin, registration(item)).attestationTrusted
+        );
+        this.refuses("untrusted_authenticator", func(): any {
+            return party({"attestationRoots": [other], "requireTrustedAttestation": true}).finishRegistration(
+                begin,
+                registration(item)
+            );
+        });
+        list<string> asked = [];
+        let root = attestation.toPem(bytes.fromHex(load()["rootCertificate"] as string));
+        let picker = func(string aaguid): list<string> {
+            asked.push(aaguid);
+            return [root];
+        };
+        let made = party({"attestationRoots": picker, "requireTrustedAttestation": true}).finishRegistration(
+            begin,
+            registration(item)
+        );
+        this.assertTrue(made.attestationTrusted);
+        this.assertEquals([made.aaguid], asked);
+        let plain = named("No Attestation");
+        this.refuses("untrusted_authenticator", func(): any {
+            return party({"attestationRoots": [root], "requireTrustedAttestation": true}).finishRegistration(
+                flow("registration", plain["registration"]["challenge"]),
+                registration(plain)
+            );
+        });
+    }
+
+    @test
+    func everyFormatNoticesTampering(): void {
+        /* Setting the sign count changes the signed data in each format. */
+        for (name in ["Self Attestation", "Packed Attestation with ES256", "TPM", "Android Key", "Apple"]) {
+            let item = named(name);
+            let r = item["registration"] as dict<string, any>;
+            string hash = crypt.sha256("example.org");
+            string object = r["attestationObject"] as string;
+            int at = object.indexOf(hash) + 66;
+            r["attestationObject"] = object.substring(0, at) + "00000007" + object.substring(at + 8);
+            this.refuses("invalid_attestation", func(): any {
+                return party().finishRegistration(
+                    flow("registration", r["challenge"]),
+                    registration(item)
+                );
+            });
+        }
+        /* U2F does not sign the count, so change the client data instead. */
+        let u2f = named("U2F");
+        let begin = flow("registration", u2f["registration"]["challenge"]);
+        u2f["registration"]["clientDataJSON"] = (u2f["registration"]["clientDataJSON"] as string) + "20";
+        this.refuses(
+            "invalid_attestation",
+            func(): any { return party().finishRegistration(begin, registration(u2f)); }
+        );
+    }
+
+    /* Edits certificates and TPM data in place. The statement's own signature still verifies, so only the named rule can refuse it. */
+    @test
+    func eachAttestationRuleIsChecked(): void {
+        string android = named("Android Key")["registration"]["clientDataJSON"] as string;
+        string request = crypt.sha256(bytes.fromHex(android));
+        string unit = bytes.fromString("Authenticator Attestation").toHex();
+        string other = bytes.fromString("Authenticator Attestatiom").toHex();
+        let cases = [
+            [
+                "Packed Attestation with ES256",
+                "0c19" + unit,
+                "0c19" + other,
+                "not an attestation certificate",
+            ],
+            ["Android Key", request, "00".repeat(32), "different request"],
+            ["Android Key", "bf853e03020100", "bf853e03020101", "not generated for signing"],
+            ["Android Key", "bf853e03020100", "bf845803020100", "available to every app"],
+            ["Android Key", "a1053103020102", "a1053103020103", "not generated for signing"],
+        ];
+        for (item in cases) {
+            this.assertThrowsOf(tampered(item[0], item[1], item[2]), "AuthError", item[3]);
+        }
+
+        let tpm = cbor.decodeMap(
+            bytes.fromHex(named("TPM")["registration"]["attestationObject"] as string)
+        );
+        string area = (tpm["attStmt"]["pubArea"] as bytes).toHex();
+        string lastByte = area.endsWith("00") ? "01" : "00";
+        this.assertThrowsOf(
+            tampered("TPM", area, area.substring(0, area.length() - 2) + lastByte),
+            "AuthError",
+            "vouches for a different key"
+        );
+        /* The attributes, which the key comparison does not cover. */
+        string attributes = area.substring(8, 16) == "00000000" ? "00000001" : "00000000";
+        this.assertThrowsOf(
+            tampered("TPM", area, area.substring(0, 8) + attributes + area.substring(16)),
+            "AuthError",
+            "certified a different key"
+        );
+    }
+
+    @test
+    func aCertificateForAnotherModelIsRefused(): void {
+        let rp = webauthn.RelyingParty({
+            "id": "example.com",
+            "name": "Example",
+            "origins": ["https://example.com"],
+            "attestation": "direct",
+        });
+        let run = func(string aaguid): webauthn.Credential {
+            let start = rp.beginRegistration("u", "u");
+            let key = device.Authenticator();
+            string signer = crypt.generateEcKey();
+            bytes client = key.clientData("webauthn.create", start.options["challenge"] as string);
+            bytes signature = crypt.sign(
+                "ES256",
+                signer,
+                bytes.concat(key.authData(true), hex(crypt.sha256(client)))
+            );
+            return rp.finishRegistration(
+                start.flow,
+                key.create(start.options, "packed", {
+                    "alg": -7,
+                    "sig": signature,
+                    "x5c": [modelCertificate(signer, aaguid)],
+                })
+            );
+        };
+        this.assertEquals("packed", run("00".repeat(16)).attestationFormat);
+        this.assertThrowsOf(
+            func(): any { return run("11".repeat(16)); },
+            "AuthError",
+            "different authenticator model"
+        );
+    }
+
+    @test
+    func malformedStatementsAreRefused(): void {
+        let rp = webauthn.RelyingParty({
+            "id": "example.com",
+            "name": "Example",
+            "origins": ["https://example.com"],
+            "attestation": "direct",
+        });
+        let cases = [
+            ["none", {"x": 1}],
+            ["packed", {}],
+            ["packed", {"alg": -7, "sig": bytes.fromHex("00")}],
+            ["packed", {"alg": -7, "sig": bytes.fromHex("00"), "x5c": []}],
+            ["packed", {"alg": -7, "sig": bytes.fromHex("00"), "x5c": [bytes.fromHex("3000")]}],
+            ["packed", {"alg": -7, "sig": bytes.fromHex("00"), "x5c": 5}],
+            ["fido-u2f", {}],
+            ["android-key", {}],
+            ["apple", {}],
+            ["tpm", {}],
+            [
+                "tpm",
+                {
+                    "ver": "2.0",
+                    "alg": -7,
+                    "certInfo": bytes.fromHex("00"),
+                    "pubArea": bytes.fromHex("000b"),
+                },
+            ],
+        ];
+        for (item in cases) {
+            let start = rp.beginRegistration("u", "u");
+            string code = "none";
+            try {
+                rp.finishRegistration(
+                    start.flow,
+                    device.Authenticator().create(
+                        start.options,
+                        item[0] as string,
+                        item[1] as dict<any, any>
+                    )
+                );
+            } catch (RuntimeError e) {
+                code = "${typeof(e)}";
+            }
+            this.assertEquals("AuthError", code);
+        }
+        let start = rp.beginRegistration("u", "u");
+        this.refuses("unsupported_attestation", func(): any {
+            return rp.finishRegistration(
+                start.flow,
+                device.Authenticator().create(start.options, "android-safetynet")
+            );
+        });
+    }
+
+    @test
+    func metadataSuppliesRootsForTrustedModels(): void {
+        let made = crypt.generateSelfSignedCert({"subject": {"commonName": "MDS"}});
+        string cert = made["cert"] as string;
+        string root = load()["rootCertificate"] as string;
+        let sign = func(dict<string, any> body, string key): string {
+            let der = cert.replaceRegex("-----[A-Z ]+-----|\\s", "");
+            string input = bytes.toBase64Url(bytes.fromString(json.stringify({"alg": "ES256", "x5c": [der]}))) + "." + bytes.toBase64Url(bytes.fromString(json.stringify(body)));
+            return input + "." + bytes.toBase64Url(crypt.sign("ES256", key, input, {"ecdsaFormat": "raw"}));
+        };
+        let model = func(string id, string status): dict<string, any> {
+            return {
+                "aaguid": id,
+                "statusReports": [{"status": status}],
+                "metadataStatement": {
+                    "attestationRootCertificates": [bytes.toBase64(bytes.fromHex(root))],
+                },
+            };
+        };
+        let body = {
+            "no": 7,
+            "nextUpdate": "2027-02-01",
+            "entries": [model("good", "FIDO_CERTIFIED"), model("bad", "REVOKED"), {"aaid": "uaf"}],
+        };
+        string blob = sign(body, made["key"] as string);
+        let data = metadata.Metadata(blob, [cert], NOW);
+        this.assertEquals(7, data.number);
+        this.assertEquals("2027-02-01", data.nextUpdate);
+        this.assertEquals(1, data.roots("GOOD").length());
+        this.assertEquals([], data.roots("bad"));
+        this.assertTrue(data.isCompromised("bad"));
+        this.assertEquals([], data.roots("unknown"));
+        string other = crypt.generateSelfSignedCert({"subject": {"commonName": "Other"}})["cert"] as string;
+        this.refuses(
+            "invalid_metadata",
+            func(): any { return metadata.Metadata(blob, [other], NOW); }
+        );
+        this.refuses(
+            "bad_signature",
+            func(): any {
+                return metadata.Metadata(sign(body, crypt.generateEcKey()), [cert], NOW);
+            }
+        );
+    }
+}

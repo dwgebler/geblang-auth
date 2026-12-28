@@ -1,0 +1,311 @@
+import crypt;
+import json;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.tests.base as base;
+import gebauth.tests.mock as mock;
+
+func client(mock.MockProvider idp, dict<string, any> extra = {}): oauth2.Client {
+    dict<string, any> opts = {
+        "clientId": "client-1",
+        "clientSecret": "s3cret&=:+",
+        "redirectUri": "https://app.example/callback",
+        "scopes": ["read"],
+        "issuer": idp.issuer,
+        "authorizationEndpoint": idp.issuer + "/authorize",
+        "tokenEndpoint": idp.issuer + "/token",
+        "revocationEndpoint": idp.issuer + "/revoke",
+        "introspectionEndpoint": idp.issuer + "/introspect",
+        "deviceAuthorizationEndpoint": idp.issuer + "/device",
+        "transport": idp,
+        "clock": idp.clock(),
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return oauth2.Client(opts);
+}
+
+class OAuth2Test extends base.AuthTest {
+    @test
+    func codeChallengeMatchesRfc7636(): void {
+        this.assertEquals(
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            oauth2.codeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        );
+    }
+
+    @test
+    func beginBuildsTheAuthorizationUrl(): void {
+        let idp = mock.MockProvider();
+        let start = client(idp).begin({"params": {"prompt": "login"}});
+        let q = mock.query(start.url);
+        this.assertTrue(start.url.startsWith(idp.issuer + "/authorize?"));
+        this.assertEquals("code", q["response_type"]);
+        this.assertEquals("client-1", q["client_id"]);
+        this.assertEquals("https://app.example/callback", q["redirect_uri"]);
+        this.assertEquals("read", q["scope"]);
+        this.assertEquals("login", q["prompt"]);
+        this.assertEquals("S256", q["code_challenge_method"]);
+        this.assertEquals(oauth2.codeChallenge(start.flow.codeVerifier), q["code_challenge"]);
+        this.assertEquals(start.flow.state, q["state"]);
+        this.assertFalse(start.url.contains(start.flow.codeVerifier));
+    }
+
+    @test
+    func everyFlowIsUnique(): void {
+        let c = client(mock.MockProvider());
+        let a = c.begin().flow;
+        let b = c.begin().flow;
+        this.assertNotEquals(a.state, b.state);
+        this.assertNotEquals(a.codeVerifier, b.codeVerifier);
+        this.assertEquals(43, a.codeVerifier.length());
+    }
+
+    @test
+    func callersCannotOverrideProtectedParameters(): void {
+        let c = client(mock.MockProvider());
+        for (name in ["state", "redirect_uri", "code_challenge", "nonce"]) {
+            this.assertThrowsOf(
+                func(): any { return c.begin({"params": {name: "x"}}); },
+                "ValueError",
+                name
+            );
+        }
+    }
+
+    @test
+    func finishExchangesTheCodeAfterASessionRoundTrip(): void {
+        let idp = mock.MockProvider();
+        idp.tokenFields = {"refresh_token": "rt-1"};
+        let c = client(idp);
+        let start = c.begin();
+        let flow = oauth2.Flow(json.parse(json.stringify(start.flow.toDict())) as dict<string, any>);
+        let tokens = c.finish(flow, {"state": start.flow.state, "code": "abc"});
+        this.assertEquals("at-1", tokens.accessToken);
+        this.assertEquals("rt-1", tokens.refreshToken);
+        this.assertEquals(idp.now + 3600, tokens.expiresAt);
+        this.assertEquals(["read"], tokens.scopes);
+        let sent = idp.last();
+        this.assertEquals("authorization_code", sent["form"]["grant_type"]);
+        this.assertEquals("abc", sent["form"]["code"]);
+        this.assertEquals(start.flow.codeVerifier, sent["form"]["code_verifier"]);
+        this.assertEquals("https://app.example/callback", sent["form"]["redirect_uri"]);
+        /* client-1:s3cret%26%3D%3A%2B */
+        this.assertEquals(
+            "Basic Y2xpZW50LTE6czNjcmV0JTI2JTNEJTNBJTJC",
+            sent["headers"]["Authorization"]
+        );
+        this.assertFalse((sent["form"] as dict<string, any>).contains("client_secret"));
+    }
+
+    @test
+    func badCallbacksAreRefusedBeforeAnyRequest(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        let flow = c.begin().flow;
+        string state = flow.state;
+        this.refuses("state_mismatch", func(): any { return c.finish(flow, {"code": "x"}); });
+        this.refuses(
+            "state_mismatch",
+            func(): any { return c.finish(flow, {"code": "x", "state": state + "x"}); }
+        );
+        this.refuses(
+            "state_mismatch",
+            func(): any { return c.finish(flow, {"error": "access_denied", "state": "forged"}); }
+        );
+        this.refuses(
+            "invalid_callback",
+            func(): any { return c.finish(flow, {"code": ["a", "b"], "state": state}); }
+        );
+        this.refuses("invalid_callback", func(): any { return c.finish(flow, {"state": state}); });
+        this.refuses("issuer_mismatch", func(): any {
+            return c.finish(flow, {"code": "x", "state": state, "iss": "https://evil.example"});
+        });
+        this.refuses(
+            "provider_error",
+            func(): any { return c.finish(flow, {"error": "access_denied", "state": state}); }
+        );
+        idp.now += 600;
+        this.refuses(
+            "flow_expired",
+            func(): any { return c.finish(flow, {"code": "x", "state": state}); }
+        );
+        this.assertEquals(0, idp.requests.length());
+    }
+
+    @test
+    func aRequiredIssuerMustBePresent(): void {
+        let c = client(mock.MockProvider(), {"requireIssuer": true});
+        let flow = c.begin().flow;
+        this.refuses(
+            "issuer_mismatch",
+            func(): any { return c.finish(flow, {"code": "x", "state": flow.state}); }
+        );
+    }
+
+    @test
+    func damagedFlowsAreRefused(): void {
+        this.refuses("invalid_flow", func(): any { return oauth2.Flow({}); });
+        this.refuses("invalid_flow", func(): any {
+            return oauth2.Flow({"state": 1, "codeVerifier": "x", "redirectUri": "x", "expiresAt": 1});
+        });
+    }
+
+    @test
+    func providerErrorsCarryTheirCodeAtAnyStatus(): void {
+        for (status in [200, 400, 401]) {
+            let idp = mock.MockProvider();
+            idp.reply(idp.issuer + "/token", status, {
+                "error": "invalid_grant",
+                "error_description": "code was used",
+            });
+            try {
+                client(idp).refresh("rt");
+                this.assertEquals("an error", "nothing thrown");
+            } catch (errors.ProviderError e) {
+                this.assertEquals("invalid_grant", e.providerCode);
+                this.assertEquals("code was used", e.description);
+                this.assertFalse(e.message.contains("code was used"));
+            }
+        }
+    }
+
+    @test
+    func unusableTokenResponsesAreRefused(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        string address = idp.issuer + "/token";
+        idp.reply(address, 200, "<html>");
+        this.refuses("invalid_response", func(): any { return c.refresh("rt"); });
+        idp.reply(address, 200, {"token_type": "Bearer"});
+        this.refuses("invalid_response", func(): any { return c.refresh("rt"); });
+        idp.reply(address, 200, {"access_token": "x", "token_type": "mac"});
+        this.refuses("unsupported_token", func(): any { return c.refresh("rt"); });
+        idp.reply(address, 502, "down");
+        this.refuses("provider_error", func(): any { return c.refresh("rt"); });
+    }
+
+    @test
+    func refreshKeepsTheOldTokenUnlessRotated(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        this.assertEquals("old", c.refresh("old").refreshToken);
+        idp.tokenFields = {"refresh_token": "new"};
+        this.assertEquals("new", c.refresh("old").refreshToken);
+    }
+
+    @test
+    func clientAuthenticationMethods(): void {
+        let idp = mock.MockProvider();
+        client(idp, {"authMethod": "post"}).clientCredentials(["api"]);
+        let sent = idp.last();
+        this.assertEquals("s3cret&=:+", sent["form"]["client_secret"]);
+        this.assertEquals("api", sent["form"]["scope"]);
+        this.assertFalse((sent["headers"] as dict<string, any>).contains("Authorization"));
+
+        client(idp, {"clientSecret": null, "privateKey": idp.key, "signingAlg": "ES256", "keyId": "me"}).clientCredentials();
+        let assertion = idp.last()["form"]["client_assertion"] as string;
+        let claims = crypt.jwtVerify(assertion, crypt.publicKey(idp.key), {
+            "now": idp.now,
+            "audience": idp.issuer + "/token",
+        });
+        this.assertNotNull(claims);
+        this.assertEquals("client-1", claims["sub"]);
+        this.assertEquals("me", crypt.jwtDecode(assertion)["header"]["kid"]);
+
+        let open = client(idp, {"clientSecret": null});
+        this.assertEquals("none", open.authMethod);
+        open.refresh("rt");
+        this.assertEquals("client-1", idp.last()["form"]["client_id"]);
+        this.refuses("unsupported", func(): any { return open.clientCredentials(); });
+    }
+
+    @test
+    func pushedRequestsKeepParametersOutOfTheBrowser(): void {
+        let idp = mock.MockProvider();
+        idp.reply(idp.issuer + "/par", 201, {"request_uri": "urn:example:1", "expires_in": 60});
+        let start = client(idp, {"pushedAuthorizationEndpoint": idp.issuer + "/par"}).begin();
+        this.assertEquals(
+            {"client_id": "client-1", "request_uri": "urn:example:1"},
+            mock.query(start.url)
+        );
+        this.assertEquals(start.flow.state, idp.last()["form"]["state"]);
+    }
+
+    @test
+    func deviceFlow(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        idp.reply(idp.issuer + "/device", 200, {
+            "device_code": "dc",
+            "user_code": "ABCD",
+            "verification_uri": "https://id.example/activate",
+            "expires_in": 900,
+            "interval": 5,
+        });
+        let device = c.beginDevice();
+        this.assertEquals("ABCD", device.userCode);
+        idp.reply(idp.issuer + "/token", 400, {"error": "authorization_pending"});
+        this.assertNull(c.pollDevice(device));
+        this.assertEquals(5, device.intervalSeconds);
+        idp.reply(idp.issuer + "/token", 400, {"error": "slow_down"});
+        this.assertNull(c.pollDevice(device));
+        this.assertEquals(10, device.intervalSeconds);
+        idp.reply(idp.issuer + "/token", 400, {"error": "access_denied"});
+        this.refuses("provider_error", func(): any { return c.pollDevice(device); });
+        idp.replies.remove(idp.issuer + "/token");
+        this.assertEquals("at-1", (c.pollDevice(device) as oauth2.TokenSet).accessToken);
+        idp.now += 900;
+        this.refuses("flow_expired", func(): any { return c.pollDevice(device); });
+    }
+
+    @test
+    func revokeAndIntrospect(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        idp.reply(idp.issuer + "/revoke", 200, "");
+        c.revoke("rt", "refresh_token");
+        this.assertEquals({"token": "rt", "token_type_hint": "refresh_token"}, idp.last()["form"]);
+        idp.reply(idp.issuer + "/introspect", 200, {"active": false});
+        this.assertNull(c.introspect("x"));
+        idp.reply(idp.issuer + "/introspect", 200, {"active": "true"});
+        this.assertNull(c.introspect("x"));
+        idp.reply(idp.issuer + "/introspect", 200, {"active": true, "sub": "u"});
+        this.assertEquals("u", c.introspect("x")["sub"]);
+    }
+
+    @test
+    func unsafeSettingsAreRefused(): void {
+        let idp = mock.MockProvider();
+        let bad = [
+            {"tokenEndpoint": "http://id.example/token"},
+            {"tokenEndpoint": "http://localhost@evil.example/token"},
+            {"redirectUri": "http://app.example/cb"},
+            {"authMethod": "basic", "clientSecret": null},
+            {"authMethod": "digest"},
+            {"clientSecert": "typo"},
+            {"clientId": " "},
+        ];
+        for (opts in bad) {
+            this.assertThrowsOf(
+                func(): any { return client(idp, opts as dict<string, any>); },
+                "ValueError"
+            );
+        }
+        client(idp, {
+            "tokenEndpoint": "http://127.0.0.1:9/token",
+            "redirectUri": "http://localhost:8080/cb",
+        });
+    }
+
+    @test
+    func secretsDoNotAppearWhenPrinted(): void {
+        let idp = mock.MockProvider();
+        let c = client(idp);
+        let start = c.begin();
+        let tokens = c.refresh("rt");
+        this.assertEquals("Flow(redacted)", "${start.flow}");
+        this.assertEquals("TokenSet(redacted)", "${tokens}");
+    }
+}

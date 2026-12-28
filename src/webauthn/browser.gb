@@ -1,0 +1,86 @@
+module gebauth.webauthn.browser;
+
+/**
+ * JavaScript for the page, as an ES module exporting three functions. Serve
+ * it from your own site with the type text/javascript.
+ *
+ * - `register(options)` and `signIn(options)` take `Ceremony.options` and
+ *   return the plain object to send back as JSON.
+ * - `signIn(options, {autofill: true})` offers passkeys in a form field
+ *   marked autocomplete="username webauthn".
+ * - `supported()` tells whether to show a passkey button at all.
+ *
+ * When the user cancels, the promise rejects with a NotAllowedError.
+ */
+export const string SCRIPT = '''const toBytes = (text) => {
+  const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(plain, (c) => c.charCodeAt(0));
+};
+
+const toText = (buffer) => {
+  let plain = "";
+  for (const b of new Uint8Array(buffer)) plain += String.fromCharCode(b);
+  return btoa(plain).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+
+const descriptors = (list) => (list || []).map((item) => ({ ...item, id: toBytes(item.id) }));
+
+let pending = null;
+
+/* Only one request may be open at a time: a button click replaces a waiting autofill request. */
+const newSignal = () => {
+  if (pending) pending.abort(new DOMException("Replaced by a newer request", "AbortError"));
+  pending = new AbortController();
+  return pending.signal;
+};
+
+export const supported = () => typeof window.PublicKeyCredential === "function";
+
+export async function register(options) {
+  const credential = await navigator.credentials.create({
+    signal: newSignal(),
+    publicKey: {
+      ...options,
+      challenge: toBytes(options.challenge),
+      user: { ...options.user, id: toBytes(options.user.id) },
+      excludeCredentials: descriptors(options.excludeCredentials),
+    },
+  });
+  const { response } = credential;
+  return {
+    id: credential.id,
+    rawId: toText(credential.rawId),
+    type: credential.type,
+    response: {
+      clientDataJSON: toText(response.clientDataJSON),
+      attestationObject: toText(response.attestationObject),
+      transports: response.getTransports ? response.getTransports() : [],
+    },
+  };
+}
+
+export async function signIn(options, { autofill = false } = {}) {
+  const request = {
+    signal: newSignal(),
+    publicKey: {
+      ...options,
+      challenge: toBytes(options.challenge),
+      allowCredentials: descriptors(options.allowCredentials),
+    },
+  };
+  if (autofill) request.mediation = "conditional";
+  const credential = await navigator.credentials.get(request);
+  const { response } = credential;
+  return {
+    id: credential.id,
+    rawId: toText(credential.rawId),
+    type: credential.type,
+    response: {
+      clientDataJSON: toText(response.clientDataJSON),
+      authenticatorData: toText(response.authenticatorData),
+      signature: toText(response.signature),
+      userHandle: response.userHandle ? toText(response.userHandle) : null,
+    },
+  };
+}
+''';

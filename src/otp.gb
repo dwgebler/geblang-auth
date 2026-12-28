@@ -1,0 +1,149 @@
+module gebauth.otp;
+import bytes;
+import crypt;
+import encoding;
+import secrets;
+import gebauth.support as support;
+import url;
+
+/*
+ * One-time codes from authenticator apps: TOTP (RFC 6238) and HOTP
+ * (RFC 4226). A code has only six digits, so the caller must limit
+ * failed attempts per account.
+ */
+
+/** Settings shared by every function here. The defaults are what authenticator apps support. */
+export class OtpOptions {
+    string algorithm;
+    int digits;
+    int periodSeconds;
+
+    func OtpOptions(string algorithm = "SHA1", int digits = 6, int periodSeconds = 30) {
+        if (!["SHA1", "SHA256", "SHA512"].contains(algorithm)) {
+            throw ValueError("OtpOptions: algorithm must be SHA1, SHA256 or SHA512");
+        }
+        if (digits < 6 || digits > 8) {
+            throw ValueError("OtpOptions: digits must be from 6 to 8");
+        }
+        if (periodSeconds < 1) {
+            throw ValueError("OtpOptions: periodSeconds must be at least 1");
+        }
+        this.algorithm = algorithm;
+        this.digits = digits;
+        this.periodSeconds = periodSeconds;
+    }
+}
+
+/** A new Base32 secret for one user. Encrypt it before storing it. */
+export func generateSecret(int size = 20): string {
+    if (size < 16) {
+        throw ValueError("generateSecret: size must be at least 16 bytes");
+    }
+    return encoding.base32Encode(secrets.randomBytes(size)).replace("=", "");
+}
+
+func decodeSecret(string secret): bytes {
+    string text = secret.upper().replace(" ", "").replace("-", "").replace("=", "");
+    if (text.isEmpty()) {
+        throw ValueError("the secret is empty");
+    }
+    try {
+        any raw = encoding.base32Decode(text.padEnd((text.length() + 7) // 8 * 8, "="));
+        return raw instanceof bytes ? raw as bytes : bytes.fromString(raw as string);
+    } catch (Error e) {
+        throw ValueError("the secret is not valid Base32");
+    }
+}
+
+/** The code for a counter value. */
+export func hotp(string secret, int counter, ?OtpOptions options = null): string {
+    OtpOptions o = options ?? OtpOptions();
+    if (counter < 0) {
+        throw ValueError("hotp: counter must not be negative");
+    }
+    list<int> message = [];
+    int rest = counter;
+    for (i in 1..8) {
+        message.prepend(rest % 256);
+        rest = rest // 256;
+    }
+    bytes mac = crypt.hmacBytes(o.algorithm.lower(), decodeSecret(secret), bytes.fromList(message));
+    int offset = mac[mac.length() - 1] % 16;
+    int number = (mac[offset] % 128) * 16777216 + mac[offset + 1] * 65536 + mac[offset + 2] * 256 + mac[offset + 3];
+    return "${number % (10 ** o.digits)}".padStart(o.digits, "0");
+}
+
+/** The code an authenticator app shows at a time in Unix seconds. */
+export func totp(string secret, int now, ?OtpOptions options = null): string {
+    OtpOptions o = options ?? OtpOptions();
+    return hotp(secret, now // o.periodSeconds, o);
+}
+
+func normalise(string code): string {
+    return code.replace(" ", "").replace("-", "");
+}
+
+/* Compares against every counter in the range, so timing does not reveal which one matched. */
+func matchCounter(string secret, string code, int first, int last, OtpOptions o): ?int {
+    string given = normalise(code);
+    if (given.length() != o.digits) {
+        return null;
+    }
+    ?int found = null;
+    int counter = first < 0 ? 0 : first;
+    while (counter <= last) {
+        if (support.same(hotp(secret, counter, o), given) && found == null) {
+            found = counter;
+        }
+        counter += 1;
+    }
+    return found;
+}
+
+/**
+ * Checks a TOTP code. Returns the time step it matched, or null. Store
+ * the step with the user and pass it as `afterStep` next time, so a code
+ * seen by someone else cannot be used again. `window` is how many steps
+ * of clock drift to allow either way.
+ */
+export func verifyTotp(string secret, string code, int now, int afterStep = -1, int window = 1, ?OtpOptions options = null): ?int {
+    OtpOptions o = options ?? OtpOptions();
+    if (window < 0 || window > 10) {
+        throw ValueError("verifyTotp: window must be from 0 to 10");
+    }
+    int current = now // o.periodSeconds;
+    int first = current - window;
+    return matchCounter(
+        secret,
+        code,
+        first > afterStep ? first : afterStep + 1,
+        current + window,
+        o
+    );
+}
+
+/**
+ * Checks a HOTP code from `counter` onwards. Returns the next counter to
+ * store, or null. `lookAhead` allows for codes generated but never used.
+ */
+export func verifyHotp(string secret, string code, int counter, int lookAhead = 5, ?OtpOptions options = null): ?int {
+    if (lookAhead < 0 || lookAhead > 100) {
+        throw ValueError("verifyHotp: lookAhead must be from 0 to 100");
+    }
+    ?int matched = matchCounter(secret, code, counter, counter + lookAhead, options ?? OtpOptions());
+    return matched == null ? null : matched + 1;
+}
+
+/* Authenticator apps show a literal + for a form-encoded space. */
+func encodeLabel(string text): string {
+    return url.encode(text).replace("+", "%20");
+}
+
+/** The `otpauth://` address to show as a QR code during setup. It contains the secret. */
+export func totpUri(string secret, string issuer, string account, ?OtpOptions options = null): string {
+    OtpOptions o = options ?? OtpOptions();
+    if (issuer.contains(":") || account.contains(":")) {
+        throw ValueError("totpUri: issuer and account must not contain a colon");
+    }
+    return "otpauth://totp/${encodeLabel(issuer)}:${encodeLabel(account)}?secret=${encodeLabel(secret)}&issuer=${encodeLabel(issuer)}" + "&algorithm=${o.algorithm}&digits=${o.digits}&period=${o.periodSeconds}";
+}

@@ -1,0 +1,28 @@
+import io;
+import datetime;
+import gebauth.otp as otp;
+import gebauth.recovery as recovery;
+import gebauth.webauthn as webauthn;
+import json;
+
+/* Runs without a network or a browser: geblang examples/offline_demo.gb */
+
+string secret = otp.generateSecret();
+int now = datetime.nowUnix() as int;
+string code = otp.totp(secret, now);
+?int step = otp.verifyTotp(secret, code, now);
+io.println("code accepted: ${step != null}");
+io.println("same code again: ${otp.verifyTotp(secret, code, now, afterStep: step as int) != null}");
+
+string key = "replace-with-32-random-bytes-from-your-secrets";
+let codes = recovery.generate(key, "user-1", 3);
+io.println("recovery codes: ${codes.codes.length()}");
+io.println("first one matches: ${recovery.find(key, "user-1", codes.codes[0], codes.hashes) != null}");
+
+let site = webauthn.RelyingParty({
+    "id": "example.com",
+    "name": "Example",
+    "origins": ["https://example.com"],
+});
+let start = site.beginRegistration("user-1", "ada", existing: []);
+io.println("passkey options: ${json.stringify(start.options).length() > 100}");

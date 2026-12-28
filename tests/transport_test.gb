@@ -1,0 +1,35 @@
+import http;
+import gebauth.support as support;
+import gebauth.tests.base as base;
+import gebauth.transport as transport;
+
+class TransportTest extends base.AuthTest {
+    @test
+    func doesNotFollowRedirectsAndLimitsSize(): void {
+        let server = http.listen("127.0.0.1:0", func(dict<string, any> req): dict<string, any> {
+            string path = req["path"] as string;
+            if (path == "/redirect") {
+                return {"status": 302, "headers": {"Location": "/target"}, "body": ""};
+            }
+            return {"status": 200, "body": path == "/big" ? "x".repeat(5000) : "{\"ok\":true}"};
+        });
+        defer http.close(server);
+        string at = "http://" + http.serverAddr(server);
+        let t = transport.HttpTransport({"maxResponseBytes": 1000});
+        this.assertEquals(302, t.send("GET", at + "/redirect", {}, "").status);
+        this.assertEquals({"ok": true}, t.send("GET", at + "/x", {}, "").object());
+        this.refuses("network_error", func(): any { return t.send("GET", at + "/big", {}, ""); });
+        this.refuses(
+            "network_error",
+            func(): any { return t.send("GET", "http://127.0.0.1:1/", {}, ""); }
+        );
+    }
+
+    @test
+    func base64UrlIsStrict(): void {
+        this.assertEquals("00", (support.decodeBase64Url("AA") as bytes).toHex());
+        for (bad in ["AB", "AA==", "A", "+/", " AA", "AA\n", 5, null]) {
+            this.assertNull(support.decodeBase64Url(bad));
+        }
+    }
+}

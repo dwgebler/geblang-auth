@@ -1,0 +1,433 @@
+module gebauth.webauthn.attestation;
+import bytes;
+import crypt;
+import datetime;
+import gebauth.errors as errors;
+import gebauth.support as support;
+import gebauth.webauthn.authdata as authdata;
+import gebauth.webauthn.cbor as cbor;
+import gebauth.webauthn.cose as cose;
+
+/*
+ * Attestation statements: an authenticator's evidence of its own make and
+ * model. Verifying one proves only that the statement is consistent; the
+ * certificate chain must also lead to a root the application trusts.
+ */
+
+/** The outcome. `kind` is "none", "self" or "certificate"; `chain` is PEM, leaf first. */
+export class Attestation {
+    string format;
+    string kind;
+    list<string> chain;
+
+    func Attestation(string format, string kind, list<string> chain = []) {
+        this.format = format;
+        this.kind = kind;
+        this.chain = chain;
+    }
+}
+
+func bad(string why): errors.AuthError {
+    return errors.AuthError("invalid_attestation", "the attestation was refused: ${why}");
+}
+
+export func toPem(bytes der): string {
+    return "-----BEGIN CERTIFICATE-----\n" + bytes.toBase64(der) + "\n-----END CERTIFICATE-----\n";
+}
+
+/* An attestation certificate, with the parts parseCert does not expose. */
+class Certificate {
+    string pem;
+    dict<string, any> info;
+    int version;
+    dict<string, any> subject;
+
+    func Certificate(bytes der) {
+        this.pem = toPem(der);
+        try {
+            this.info = crypt.parseCert(this.pem) as dict<string, any>;
+            let body = (crypt.asn1Decode(der) as list<any>)[0] as list<any>;
+            this.version = body[0] instanceof dict ? 3 : 1;
+            if (body[0] instanceof dict) {
+                any number = (body[0] as dict<string, any>)["value"];
+                number = number instanceof list ? (number as list<any>)[0] : number;
+                this.version = number instanceof int ? (number as int) + 1 : (number as bytes)[(number as bytes).length() - 1] + 1;
+            }
+            this.subject = {};
+            for (group in body[this.version == 1 ? 4 : 5] as list<any>) {
+                for (pair in group as list<any>) {
+                    this.subject[(pair as list<any>)[0] as string] = (pair as list<any>)[1];
+                }
+            }
+        } catch (Error e) {
+            throw bad("a certificate could not be read");
+        }
+    }
+
+    func extension(string oid): ?dict<string, any> {
+        for (item in this.info["extensions"] as list<any>) {
+            if ((item as dict<string, any>)["oid"] == oid) {
+                return item as dict<string, any>;
+            }
+        }
+        return null;
+    }
+
+    func publicKey(): dict<string, any> {
+        return crypt.jwk(this.info["publicKey"] as string) as dict<string, any>;
+    }
+
+    func requireSignature(any alg, bytes data, any signature): void {
+        string name = alg instanceof int ? cose.ALGORITHMS[alg as int] ?? "" : "";
+        if (name.isEmpty() || !(signature instanceof bytes)) {
+            throw bad("its signature algorithm is not supported");
+        }
+        bool ok = false;
+        try {
+            ok = crypt.verify(name, this.pem, data, signature as bytes);
+        } catch (ValueError e) {
+            throw bad("its certificate does not fit the signature");
+        }
+        if (!ok) {
+            throw bad("its signature is wrong");
+        }
+    }
+
+    /* The certificate may name the authenticator model; if so it must match. */
+    func requireAaguid(bytes aaguid): void {
+        let found = this.extension("1.3.6.1.4.1.45724.1.1.4");
+        if (found == null) {
+            return;
+        }
+        if (found["critical"] == true || decodeDer(found["value"] as bytes) != aaguid) {
+            throw bad("its certificate is for a different authenticator model");
+        }
+    }
+}
+
+func decodeDer(bytes der): any {
+    try {
+        return crypt.asn1Decode(der);
+    } catch (Error e) {
+        throw bad("a certificate extension could not be read");
+    }
+}
+
+func chainOf(dict<any, any> statement): list<Certificate> {
+    let raw = statement["x5c"] ?? null;
+    if (!(raw instanceof list) || (raw as list<any>).isEmpty() || (raw as list<any>).length() > 10) {
+        throw bad("it has no usable certificates");
+    }
+    list<Certificate> out = [];
+    for (item in raw as list<any>) {
+        if (!(item instanceof bytes)) {
+            throw bad("it has no usable certificates");
+        }
+        out.push(Certificate(item as bytes));
+    }
+    return out;
+}
+
+func certified(string format, list<Certificate> chain): Attestation {
+    list<string> pems = [];
+    for (item in chain) {
+        pems.push(item.pem);
+    }
+    return Attestation(format, "certificate", pems);
+}
+
+/** Checks a statement against the data it covers. */
+export func verify(string format, dict<any, any> statement, authdata.AuthenticatorData data, bytes clientHash, cose.PublicKey key): Attestation {
+    bytes signed = bytes.concat(data.raw, clientHash);
+    return match (format) {
+        case "none" => verifyNone(statement);
+        case "packed" => verifyPacked(statement, data, signed, key);
+        case "fido-u2f" => verifyU2f(statement, data, clientHash, key);
+        case "tpm" => verifyTpm(statement, data, signed, key);
+        case "android-key" => verifyAndroidKey(statement, signed, clientHash, key);
+        case "apple" => verifyApple(statement, signed, key);
+        default => refuseFormat();
+    };
+}
+
+func refuseFormat(): Attestation {
+    throw errors.AuthError("unsupported_attestation", "the attestation format is not supported");
+}
+
+func verifyNone(dict<any, any> statement): Attestation {
+    if (!statement.isEmpty()) {
+        throw bad("an empty statement was expected");
+    }
+    return Attestation("none", "none");
+}
+
+func verifyPacked(dict<any, any> statement, authdata.AuthenticatorData data, bytes signed, cose.PublicKey key): Attestation {
+    let alg = statement["alg"] ?? null;
+    let signature = statement["sig"] ?? null;
+    if (!statement.contains("x5c")) {
+        /* Self attestation: signed by the new credential itself. */
+        if (alg != key.cose || !(signature instanceof bytes) || !key.verify(signed, signature as bytes)) {
+            throw bad("its signature is wrong");
+        }
+        return Attestation("packed", "self");
+    }
+    let chain = chainOf(statement);
+    let leaf = chain[0];
+    leaf.requireSignature(alg, signed, signature);
+    /* WebAuthn 8.2.1. */
+    if (leaf.version != 3 || leaf.info["isCA"] == true || (leaf.subject["2.5.4.11"] ?? null) != "Authenticator Attestation") {
+        throw bad("its certificate is not an attestation certificate");
+    }
+    for (oid in ["2.5.4.6", "2.5.4.10", "2.5.4.3"]) {
+        if (!leaf.subject.contains(oid)) {
+            throw bad("its certificate is not an attestation certificate");
+        }
+    }
+    leaf.requireAaguid(data.aaguid as bytes);
+    return certified("packed", chain);
+}
+
+func verifyU2f(dict<any, any> statement, authdata.AuthenticatorData data, bytes clientHash, cose.PublicKey key): Attestation {
+    let chain = chainOf(statement);
+    if (chain.length() != 1 || key.algorithm != "ES256") {
+        throw bad("it does not have the U2F form");
+    }
+    bytes point = bytes.concat(
+        bytes.fromHex("04"),
+        bytes.fromBase64Url(key.jwk["x"] as string),
+        bytes.fromBase64Url(key.jwk["y"] as string)
+    );
+    bytes signed = bytes.concat(
+        bytes.fromHex("00"),
+        data.rpIdHash,
+        clientHash,
+        data.credentialId as bytes,
+        point
+    );
+    chain[0].requireSignature(-7, signed, statement["sig"] ?? null);
+    return certified("fido-u2f", chain);
+}
+
+func verifyAndroidKey(dict<any, any> statement, bytes signed, bytes clientHash, cose.PublicKey key): Attestation {
+    let chain = chainOf(statement);
+    let leaf = chain[0];
+    leaf.requireSignature(statement["alg"] ?? null, signed, statement["sig"] ?? null);
+    if (!key.sameAs(leaf.publicKey())) {
+        throw bad("its certificate is for a different key");
+    }
+    let found = leaf.extension("1.3.6.1.4.1.11129.2.1.17");
+    any description = found == null ? null : decodeDer(found["value"] as bytes);
+    if (!(description instanceof list) || (description as list<any>).length() < 8) {
+        throw bad("it has no Android key description");
+    }
+    let parts = description as list<any>;
+    if (parts[4] != clientHash) {
+        throw bad("it was made for a different request");
+    }
+    bool generated = false;
+    bool signs = false;
+    for (section in [parts[6], parts[7]]) {
+        for (entry in section as list<any>) {
+            let field = entry as dict<string, any>;
+            any value = field["value"];
+            if (field["tag"] == 600) {
+                throw bad("the key is available to every app");
+            }
+            if (field["tag"] == 702) {
+                generated = unwrap(value) == 0;
+            }
+            if (field["tag"] == 1) {
+                /* Exactly one purpose: signing. */
+                signs = unwrap(value) == 2;
+            }
+        }
+    }
+    if (!generated || !signs) {
+        throw bad("the key was not generated for signing inside the device");
+    }
+    return certified("android-key", chain);
+}
+
+/* The value inside single-element sequences and context tags. */
+func unwrap(any value): any {
+    any out = value;
+    while (true) {
+        if (out instanceof list && (out as list<any>).length() == 1) {
+            out = (out as list<any>)[0];
+        } else if (out instanceof dict) {
+            out = (out as dict<string, any>)["value"] ?? null;
+        } else {
+            return out;
+        }
+    }
+}
+
+func verifyApple(dict<any, any> statement, bytes signed, cose.PublicKey key): Attestation {
+    let chain = chainOf(statement);
+    let found = chain[0].extension("1.2.840.113635.100.8.2");
+    any nonce = found == null ? null : unwrap(decodeDer(found["value"] as bytes));
+    if (nonce != support.sha256(signed)) {
+        throw bad("it was made for a different request");
+    }
+    if (!key.sameAs(chain[0].publicKey())) {
+        throw bad("its certificate is for a different key");
+    }
+    return certified("apple", chain);
+}
+
+/* A length-prefixed TPM buffer. */
+func sized(cbor.Reader reader): bytes {
+    return reader.take(reader.number(2));
+}
+
+func tpmHash(int algorithm, bytes data): bytes {
+    if (algorithm == 0x000B) {
+        return support.sha256(data);
+    }
+    if (algorithm == 0x000D) {
+        return bytes.fromHex(crypt.sha512(data));
+    }
+    throw bad("its TPM hash algorithm is not supported");
+}
+
+/* The key inside a TPMT_PUBLIC structure, as JWK fields. */
+func tpmKey(bytes area): dict<string, any> {
+    let reader = cbor.Reader(area);
+    int kind = reader.number(2);
+    reader.take(2);
+    reader.take(4);
+    sized(reader);
+    if (kind == 0x0001) {
+        skipSymmetric(reader);
+        skipScheme(reader);
+        reader.take(2);
+        int exponent = reader.number(4);
+        if (exponent == 0) {
+            exponent = 65537;
+        }
+        string hex = "${exponent:x}";
+        hex = hex.length() % 2 == 1 ? "0" + hex : hex;
+        return {
+            "kty": "RSA",
+            "e": bytes.toBase64Url(bytes.fromHex(hex)),
+            "n": bytes.toBase64Url(sized(reader)),
+        };
+    }
+    if (kind == 0x0023) {
+        skipSymmetric(reader);
+        skipScheme(reader);
+        int curve = reader.number(2);
+        /* The key derivation scheme. */
+        skipScheme(reader);
+        let known = {0x0003: ["P-256", 32], 0x0004: ["P-384", 48], 0x0005: ["P-521", 66]};
+        if (!known.contains(curve)) {
+            throw bad("its TPM key has an unsupported curve");
+        }
+        let entry = known[curve] as list<any>;
+        int width = entry[1] as int;
+        return {
+            "kty": "EC",
+            "crv": entry[0],
+            "x": padded(sized(reader), width),
+            "y": padded(sized(reader), width),
+        };
+    }
+    throw bad("its TPM key type is not supported");
+}
+
+func skipSymmetric(cbor.Reader reader): void {
+    if (reader.number(2) != 0x0010) {
+        /* Key size and mode. */
+        reader.take(4);
+    }
+}
+
+func skipScheme(cbor.Reader reader): void {
+    if (reader.number(2) != 0x0010) {
+        /* The scheme's hash. */
+        reader.take(2);
+    }
+}
+
+func padded(bytes value, int width): string {
+    if (value.length() > width) {
+        throw bad("its TPM key is not valid");
+    }
+    return bytes.toBase64Url(
+        bytes.concat(bytes.fromHex("00".repeat(width - value.length())), value)
+    );
+}
+
+func verifyTpm(dict<any, any> statement, authdata.AuthenticatorData data, bytes signed, cose.PublicKey key): Attestation {
+    let info = statement["certInfo"] ?? null;
+    let area = statement["pubArea"] ?? null;
+    let alg = statement["alg"] ?? null;
+    if ((statement["ver"] ?? null) != "2.0" || !(info instanceof bytes) || !(area instanceof bytes)) {
+        throw bad("it does not have the TPM 2.0 form");
+    }
+    if (!key.sameAs(tpmKey(area as bytes))) {
+        throw bad("the TPM vouches for a different key");
+    }
+    let chain = chainOf(statement);
+    let leaf = chain[0];
+    leaf.requireSignature(alg, info as bytes, statement["sig"] ?? null);
+
+    /* TPMS_ATTEST: magic, type, signer, extra data, clock, firmware, then the certified name. */
+    let reader = cbor.Reader(info as bytes);
+    if (reader.number(4) != 0xFF544347 || reader.number(2) != 0x8017) {
+        throw bad("the TPM did not certify a key");
+    }
+    sized(reader);
+    bytes extra = sized(reader);
+    reader.take(17);
+    reader.take(8);
+    bytes name = sized(reader);
+    string signing = cose.ALGORITHMS[alg as int];
+    int hash = signing.endsWith("256") ? 0x000B : (signing.endsWith("512") ? 0x000D : 0);
+    if (extra != tpmHash(hash, signed)) {
+        throw bad("it was made for a different request");
+    }
+    let nameReader = cbor.Reader(name);
+    int nameHash = nameReader.number(2);
+    if (nameReader.take(name.length() - 2) != tpmHash(nameHash, area as bytes) || cbor.Reader(area as bytes, 2).number(2) != nameHash) {
+        throw bad("the TPM certified a different key");
+    }
+
+    /* WebAuthn 8.3.1. */
+    let names = leaf.extension("2.5.29.17");
+    let usage = leaf.extension("2.5.29.37");
+    any usages = usage == null ? null : decodeDer(usage["value"] as bytes);
+    if (leaf.version != 3 || leaf.info["isCA"] == true || !leaf.subject.isEmpty() || names == null || !(usages instanceof list) || !(usages as list<any>).contains("2.23.133.8.3")) {
+        throw bad("its certificate is not a TPM attestation certificate");
+    }
+    leaf.requireAaguid(data.aaguid as bytes);
+    return certified("tpm", chain);
+}
+
+/** Whether a chain leads to one of the trusted roots. A root may also be the leaf itself. */
+export func isTrusted(list<string> chain, list<string> roots, int now): bool {
+    if (chain.isEmpty() || roots.isEmpty()) {
+        return false;
+    }
+    for (root in roots) {
+        if (certificateText(root) == certificateText(chain[0])) {
+            return true;
+        }
+    }
+    try {
+        crypt.verifyCertChain({
+            "leaf": chain[0],
+            "intermediates": chain.slice(1, chain.length()),
+            "roots": roots,
+            "time": datetime.formatRFC3339(now),
+        });
+        return true;
+    } catch (Error e) {
+        return false;
+    }
+}
+
+/* A PEM certificate's Base64 alone, so line breaks do not matter. */
+func certificateText(string pem): string {
+    return pem.replaceRegex("-----[A-Z ]+-----|\\s", "");
+}

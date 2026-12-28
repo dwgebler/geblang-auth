@@ -1,0 +1,138 @@
+module gebauth.webauthn.cbor;
+import bytes;
+import gebauth.errors as errors;
+
+/*
+ * The part of CBOR (RFC 8949) that authenticators use. Input is hostile,
+ * so nesting is limited and tags, floats, indefinite lengths and
+ * duplicate keys are refused.
+ */
+
+const int MAX_DEPTH = 8;
+
+func bad(string why): errors.AuthError {
+    return errors.AuthError("malformed_response", "invalid CBOR: ${why}");
+}
+
+/** Decodes items from a buffer, tracking the position. */
+export class Reader {
+    bytes data;
+    int position;
+
+    func Reader(bytes data, int position = 0) {
+        this.data = data;
+        this.position = position;
+    }
+
+    func atEnd(): bool {
+        return this.position >= this.data.length();
+    }
+
+    func take(int count): bytes {
+        if (count > this.data.length() - this.position) {
+            throw bad("it ends too early");
+        }
+        bytes out = this.data.slice(this.position, this.position + count);
+        this.position += count;
+        return out;
+    }
+
+    /* Big-endian unsigned number. */
+    func number(int size): int {
+        int out = 0;
+        bytes raw = this.take(size);
+        for (i in 0..<size) {
+            out = out * 256 + raw[i];
+        }
+        return out;
+    }
+
+    /** The next item: int, bytes, string, list, dict, bool or null. */
+    func read(int depth = 0): any {
+        if (depth > MAX_DEPTH) {
+            throw bad("it is nested too deeply");
+        }
+        int first = this.number(1);
+        int major = first // 32;
+        int info = first % 32;
+        if (major == 7) {
+            return match (info) {
+                case 20 => false;
+                case 21 => true;
+                case 22 => null;
+                default => throwBad();
+            };
+        }
+        int size = info;
+        if (info >= 24) {
+            if (info > 27) {
+                throw bad("indefinite lengths are not allowed");
+            }
+            size = this.number(2 ** (info - 24));
+        }
+        if (major == 0) {
+            return size;
+        }
+        if (major == 1) {
+            return -1 - size;
+        }
+        if (major == 2) {
+            return this.take(size);
+        }
+        if (major == 3) {
+            bytes text = this.take(size);
+            if (!text.isUtf8()) {
+                throw bad("text is not UTF-8");
+            }
+            return text.toString();
+        }
+        /* Every element takes at least a byte, so a huge count fails here and not after a long loop. */
+        if (size > this.data.length() - this.position) {
+            throw bad("it ends too early");
+        }
+        if (major == 4) {
+            list<any> items = [];
+            for (i in 0..<size) {
+                items.push(this.read(depth + 1));
+            }
+            return items;
+        }
+        if (major == 5) {
+            dict<any, any> out = {};
+            for (i in 0..<size) {
+                any key = this.read(depth + 1);
+                if (!(key instanceof int) && !(key instanceof string)) {
+                    throw bad("a map key must be a number or text");
+                }
+                if (out.contains(key)) {
+                    throw bad("a map key is repeated");
+                }
+                out[key] = this.read(depth + 1);
+            }
+            return out;
+        }
+        throw bad("tags are not allowed");
+    }
+
+    func readMap(): dict<any, any> {
+        any value = this.read();
+        if (!(value instanceof dict)) {
+            throw bad("expected a map");
+        }
+        return value as dict<any, any>;
+    }
+}
+
+func throwBad(): any {
+    throw bad("unsupported value");
+}
+
+/** Decodes a buffer that must hold exactly one map. */
+export func decodeMap(bytes data): dict<any, any> {
+    let reader = Reader(data);
+    let out = reader.readMap();
+    if (!reader.atEnd()) {
+        throw bad("there is unexpected data after it");
+    }
+    return out;
+}

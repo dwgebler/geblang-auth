@@ -1,0 +1,535 @@
+module gebauth.oauth2;
+import bytes;
+import crypt;
+import datetime;
+import gebauth.errors as errors;
+import gebauth.support as support;
+import gebauth.transport as transport;
+
+const list<string> CLIENT_OPTIONS = [
+    "clientId",
+    "clientSecret",
+    "authMethod",
+    "privateKey",
+    "keyId",
+    "signingAlg",
+    "redirectUri",
+    "scopes",
+    "issuer",
+    "requireIssuer",
+    "authorizationEndpoint",
+    "tokenEndpoint",
+    "revocationEndpoint",
+    "introspectionEndpoint",
+    "deviceAuthorizationEndpoint",
+    "pushedAuthorizationEndpoint",
+    "flowTtlSeconds",
+    "params",
+    "transport",
+    "clock",
+];
+
+/* Parameters the client controls. Letting callers replace them would undo its protections. */
+const list<string> RESERVED_PARAMS = [
+    "response_type",
+    "client_id",
+    "client_secret",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+    "request",
+    "request_uri",
+];
+
+/** The tokens a provider issued. `raw` is its full response. */
+export class TokenSet {
+    string accessToken;
+    string tokenType;
+    ?string refreshToken;
+    ?string idToken;
+    ?int expiresAt;
+    list<string> scopes;
+    dict<string, any> raw;
+
+    func TokenSet(dict<string, any> raw, int now, list<string> requested = []) {
+        this.accessToken = textField(raw, "access_token") ?? "";
+        this.tokenType = textField(raw, "token_type") ?? "Bearer";
+        this.refreshToken = textField(raw, "refresh_token");
+        this.idToken = textField(raw, "id_token");
+        ?int lifetime = support.wholeNumber(raw["expires_in"] ?? null);
+        if (lifetime == null && (raw["expires_in"] ?? null) instanceof string) {
+            lifetime = (raw["expires_in"] as string).toIntOrNull();
+        }
+        this.expiresAt = lifetime == null ? null : now + lifetime;
+        /* RFC 6749 5.1: an omitted scope means the requested scope was granted. */
+        ?string granted = textField(raw, "scope");
+        this.scopes = granted == null ? requested.copy() : [s for s in granted.split(" ") if !s.isEmpty()];
+        this.raw = raw;
+    }
+
+    /** True once the access token has expired, or will within `leewaySeconds`. */
+    func isExpired(int now, int leewaySeconds = 30): bool {
+        return this.expiresAt != null && now + leewaySeconds >= (this.expiresAt as int);
+    }
+
+    func __string(): string {
+        return "TokenSet(redacted)";
+    }
+}
+
+/**
+ * What must be remembered between sending a user to the provider and
+ * their return. Keep it in the user's session, never in the URL, and
+ * delete it before calling `finish` so that it works only once.
+ */
+export class Flow {
+    string state;
+    string codeVerifier;
+    string redirectUri;
+    list<string> scopes;
+    ?string nonce;
+    ?int maxAge;
+    int expiresAt;
+
+    func Flow(dict<string, any> data) {
+        let state = data["state"] ?? null;
+        let verifier = data["codeVerifier"] ?? null;
+        let target = data["redirectUri"] ?? null;
+        let expiry = support.wholeNumber(data["expiresAt"] ?? null);
+        if (!(state instanceof string) || !(verifier instanceof string) || !(target instanceof string) || expiry == null) {
+            throw errors.AuthError("invalid_flow", "the stored sign-in flow is not valid");
+        }
+        this.state = state as string;
+        this.codeVerifier = verifier as string;
+        this.redirectUri = target as string;
+        this.expiresAt = expiry;
+        this.nonce = textField(data, "nonce");
+        this.maxAge = support.wholeNumber(data["maxAge"] ?? null);
+        this.scopes = support.stringsOption("Flow", data, "scopes", []);
+    }
+
+    /** A JSON-safe form for session storage. `Flow(dict)` restores it. */
+    func toDict(): dict<string, any> {
+        return {
+            "state": this.state,
+            "codeVerifier": this.codeVerifier,
+            "redirectUri": this.redirectUri,
+            "scopes": this.scopes,
+            "nonce": this.nonce,
+            "maxAge": this.maxAge,
+            "expiresAt": this.expiresAt,
+        };
+    }
+
+    func __string(): string {
+        return "Flow(redacted)";
+    }
+}
+
+/** Send the user to `url` and store `flow`. */
+export class Authorization {
+    string url;
+    Flow flow;
+
+    func Authorization(string url, Flow flow) {
+        this.url = url;
+        this.flow = flow;
+    }
+}
+
+/** A started device sign-in. Show `userCode` and `verificationUri` to the user. */
+export class DeviceAuthorization {
+    string deviceCode;
+    string userCode;
+    string verificationUri;
+    ?string verificationUriComplete;
+    int expiresAt;
+    int intervalSeconds;
+    list<string> scopes;
+
+    func DeviceAuthorization(dict<string, any> raw, int now, list<string> scopes) {
+        this.deviceCode = textField(raw, "device_code") ?? "";
+        this.userCode = textField(raw, "user_code") ?? "";
+        /* Google's older name for the same field. */
+        this.verificationUri = textField(raw, "verification_uri") ?? textField(raw, "verification_url") ?? "";
+        this.verificationUriComplete = textField(raw, "verification_uri_complete");
+        ?int lifetime = support.wholeNumber(raw["expires_in"] ?? null);
+        if (this.deviceCode.isEmpty() || this.userCode.isEmpty() || this.verificationUri.isEmpty() || lifetime == null) {
+            throw errors.AuthError("invalid_response", "the provider's device response is incomplete");
+        }
+        this.expiresAt = now + lifetime;
+        ?int interval = support.wholeNumber(raw["interval"] ?? null);
+        this.intervalSeconds = interval == null || interval < 1 ? 5 : interval;
+        this.scopes = scopes;
+    }
+}
+
+func textField(dict<string, any> data, string name): ?string {
+    let value = data[name] ?? null;
+    return value instanceof string && !(value as string).isEmpty() ? value as string : null;
+}
+
+/* Extra authorization parameters, refusing the ones the client controls. */
+func paramsOption(string label, dict<string, any> opts): dict<string, any> {
+    let params = support.dictOption(label, opts, "params");
+    for (name in params.keys()) {
+        if (RESERVED_PARAMS.contains(name)) {
+            throw ValueError("${label}: params may not set ${name}");
+        }
+    }
+    return params.copy();
+}
+
+/** The S256 code challenge for a PKCE verifier (RFC 7636). */
+export func codeChallenge(string verifier): string {
+    return bytes.toBase64Url(support.sha256(verifier));
+}
+
+/**
+ * An OAuth2 client. PKCE is always used, and the implicit and password
+ * grants are deliberately absent. Holds no per-user state, so one
+ * instance can serve every request.
+ */
+export class Client {
+    string clientId;
+    string redirectUri;
+    list<string> scopes;
+    string issuer;
+    bool requireIssuer;
+    string authMethod;
+    any clientSecret;
+    string privateKey;
+    string keyId;
+    string signingAlg;
+    dict<string, string> endpoints;
+    int flowTtlSeconds;
+    dict<string, any> params;
+    transport.Transport carrier;
+    callable clock;
+
+    func Client(dict<string, any> opts) {
+        support.checkOptions("oauth2.Client", opts, CLIENT_OPTIONS);
+        this.clientId = support.requiredOption("oauth2.Client", opts, "clientId");
+        this.redirectUri = support.stringOption("oauth2.Client", opts, "redirectUri");
+        if (!this.redirectUri.isEmpty()) {
+            support.requireSecureUrl("oauth2.Client: redirectUri", this.redirectUri);
+        }
+        this.scopes = support.stringsOption("oauth2.Client", opts, "scopes", []);
+        this.issuer = support.stringOption("oauth2.Client", opts, "issuer");
+        this.requireIssuer = support.boolOption("oauth2.Client", opts, "requireIssuer", false);
+        if (this.requireIssuer && this.issuer.isEmpty()) {
+            throw ValueError("oauth2.Client: requireIssuer needs an issuer");
+        }
+        this.clientSecret = opts["clientSecret"] ?? null;
+        if (this.clientSecret != null && !(this.clientSecret instanceof string) && !(this.clientSecret instanceof callable)) {
+            throw ValueError("oauth2.Client: clientSecret must be a string or a function returning one");
+        }
+        this.privateKey = support.stringOption("oauth2.Client", opts, "privateKey");
+        this.keyId = support.stringOption("oauth2.Client", opts, "keyId");
+        this.signingAlg = support.stringOption("oauth2.Client", opts, "signingAlg", "RS256");
+        this.authMethod = support.stringOption(
+            "oauth2.Client",
+            opts,
+            "authMethod",
+            this.clientSecret != null ? "basic" : (this.privateKey.isEmpty() ? "none" : "private_key_jwt")
+        );
+        if (!["basic", "post", "private_key_jwt", "none"].contains(this.authMethod)) {
+            throw ValueError("oauth2.Client: authMethod must be basic, post, private_key_jwt or none");
+        }
+        if ((this.authMethod == "basic" || this.authMethod == "post") && (this.clientSecret == null || this.clientSecret == "")) {
+            throw ValueError("oauth2.Client: authMethod ${this.authMethod} needs a clientSecret");
+        }
+        if (this.authMethod == "private_key_jwt" && this.privateKey.isEmpty()) {
+            throw ValueError("oauth2.Client: authMethod private_key_jwt needs a privateKey");
+        }
+        this.endpoints = {};
+        for (name in ["authorization", "token", "revocation", "introspection", "deviceAuthorization", "pushedAuthorization"]) {
+            string address = support.stringOption("oauth2.Client", opts, name + "Endpoint");
+            if (!address.isEmpty()) {
+                this.endpoints[name] = support.requireSecureUrl(
+                    "oauth2.Client: ${name}Endpoint",
+                    address
+                );
+            }
+        }
+        this.flowTtlSeconds = support.intOption("oauth2.Client", opts, "flowTtlSeconds", 600, 1);
+        this.params = paramsOption("oauth2.Client", opts);
+        this.carrier = transport.transportOption("oauth2.Client", opts);
+        this.clock = support.clockOption("oauth2.Client", opts);
+    }
+
+    func now(): int {
+        return (this.clock)() as int;
+    }
+
+    func endpoint(string name): string {
+        string address = this.endpoints[name] ?? "";
+        if (address.isEmpty()) {
+            throw errors.AuthError("unsupported", "no ${name} endpoint is configured");
+        }
+        return address;
+    }
+
+    func _secret(): string {
+        let value = this.clientSecret instanceof callable ? (this.clientSecret as callable)() : this.clientSecret;
+        return value as string;
+    }
+
+    /* Client authentication for a request to `address`, added to its headers and fields. */
+    func _authenticate(dict<string, string> headers, dict<string, any> fields): void {
+        if (this.authMethod == "basic") {
+            /* RFC 6749 2.3.1: both halves are form-encoded before Base64. */
+            string pair = support.formEncode({this.clientId: this._secret()}).replace("=", ":");
+            headers["Authorization"] = "Basic " + bytes.toBase64(bytes.fromString(pair));
+            return;
+        }
+        fields["client_id"] = this.clientId;
+        if (this.authMethod == "post") {
+            fields["client_secret"] = this._secret();
+        } else if (this.authMethod == "private_key_jwt") {
+            int now = this.now();
+            dict<string, any> signing = {"alg": this.signingAlg};
+            if (!this.keyId.isEmpty()) {
+                signing["kid"] = this.keyId;
+            }
+            fields["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+            fields["client_assertion"] = crypt.jwtSign(
+                {
+                    "iss": this.clientId,
+                    "sub": this.clientId,
+                    "aud": this.endpoint("token"),
+                    "jti": support.randomToken(16),
+                    "iat": now,
+                    "exp": now + 60,
+                },
+                this.privateKey,
+                signing
+            );
+        }
+    }
+
+    /* Posts an authenticated form. An empty success body is returned as an empty dict. */
+    func _post(string endpointName, dict<string, any> fields): dict<string, any> {
+        string address = this.endpoint(endpointName);
+        dict<string, string> headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        };
+        let body = fields.copy();
+        this._authenticate(headers, body);
+        let reply = this.carrier.send("POST", address, headers, support.formEncode(body));
+        ?dict<string, any> data = reply.object();
+        /* GitHub reports errors with status 200, so look for one whatever the status. */
+        if (data != null && textField(data, "error") != null) {
+            throw errors.ProviderError(data["error"] as string, textField(data, "error_description") ?? "", reply.status);
+        }
+        if (!reply.isOk()) {
+            throw errors.ProviderError("http_${reply.status}", "", reply.status);
+        }
+        if (data == null) {
+            if (reply.body.trim().isEmpty()) {
+                return {};
+            }
+            throw errors.AuthError("invalid_response", "the provider's response is not a JSON object");
+        }
+        return data;
+    }
+
+    func _tokens(dict<string, any> fields, list<string> requested): TokenSet {
+        let tokens = TokenSet(this._post("token", fields), this.now(), requested);
+        if (tokens.accessToken.isEmpty()) {
+            throw errors.AuthError("invalid_response", "the provider returned no access token");
+        }
+        if (tokens.tokenType.lower() != "bearer") {
+            throw errors.AuthError("unsupported_token", "the provider returned a token type other than Bearer");
+        }
+        return tokens;
+    }
+
+    /**
+     * Starts a sign-in. Options: `scopes`, `redirectUri`, `nonce`, `maxAge`
+     * and `params`, a dict of extra authorization parameters such as `prompt`.
+     */
+    func begin(dict<string, any> opts = {}): Authorization {
+        support.checkOptions("begin", opts, ["scopes", "redirectUri", "nonce", "maxAge", "params"]);
+        string target = support.stringOption("begin", opts, "redirectUri", this.redirectUri);
+        support.requireSecureUrl("begin: redirectUri", target);
+        list<string> scopes = support.stringsOption("begin", opts, "scopes", this.scopes);
+        let flow = Flow({
+            "state": support.randomToken(),
+            "codeVerifier": support.randomToken(),
+            "redirectUri": target,
+            "scopes": scopes,
+            "nonce": opts["nonce"] ?? null,
+            "maxAge": opts["maxAge"] ?? null,
+            "expiresAt": this.now() + this.flowTtlSeconds,
+        });
+        dict<string, any> query = {
+            "response_type": "code",
+            "client_id": this.clientId,
+            "redirect_uri": target,
+            "scope": scopes.isEmpty() ? null : scopes.join(" "),
+            "state": flow.state,
+            "nonce": flow.nonce,
+            "max_age": flow.maxAge,
+            "code_challenge": codeChallenge(flow.codeVerifier),
+            "code_challenge_method": "S256",
+        };
+        for (name, value in this.params) {
+            query[name] = value;
+        }
+        for (name, value in paramsOption("begin", opts)) {
+            query[name] = value;
+        }
+        string address = this.endpoint("authorization");
+        if (this.endpoints.contains("pushedAuthorization")) {
+            /* RFC 9126: send the request directly, so the browser carries only a reference. */
+            let pushed = this._post("pushedAuthorization", query);
+            ?string reference = textField(pushed, "request_uri");
+            if (reference == null) {
+                throw errors.AuthError("invalid_response", "the provider returned no request_uri");
+            }
+            query = {"client_id": this.clientId, "request_uri": reference};
+        }
+        return Authorization(support.addQuery(address, query), flow);
+    }
+
+    /**
+     * Completes a sign-in. `params` is the callback's query, or its form
+     * fields when the provider posts them. Throws unless they belong to `flow`.
+     */
+    func finish(Flow flow, dict<string, any> params): TokenSet {
+        /* State first: nothing else in a forged callback deserves attention, not even its error. */
+        ?string state = support.singleParam(params, "state");
+        if (state == null || !support.same(state, flow.state)) {
+            throw errors.AuthError("state_mismatch", "the callback does not belong to this sign-in");
+        }
+        if (this.now() >= flow.expiresAt) {
+            throw errors.AuthError("flow_expired", "the sign-in took too long");
+        }
+        ?string issuer = support.singleParam(params, "iss");
+        if (issuer == null ? this.requireIssuer : (!this.issuer.isEmpty() && issuer != this.issuer)) {
+            throw errors.AuthError("issuer_mismatch", "the callback came from a different provider");
+        }
+        ?string failure = support.singleParam(params, "error");
+        if (failure != null) {
+            throw errors.ProviderError(failure, support.singleParam(params, "error_description") ?? "", 0);
+        }
+        ?string code = support.singleParam(params, "code");
+        if (code == null || code.isEmpty()) {
+            throw errors.AuthError("invalid_callback", "the callback has no code");
+        }
+        return this._tokens(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": flow.redirectUri,
+                "code_verifier": flow.codeVerifier,
+            },
+            flow.scopes
+        );
+    }
+
+    /**
+     * Gets a new access token. When the provider does not rotate the
+     * refresh token, the result carries the one passed in, so the caller
+     * can always store `refreshToken` from the result.
+     */
+    func refresh(string refreshToken, list<string> scopes = []): TokenSet {
+        let tokens = this._tokens(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refreshToken,
+                "scope": scopes.isEmpty() ? null : scopes.join(" "),
+            },
+            scopes
+        );
+        if (tokens.refreshToken == null) {
+            tokens.refreshToken = refreshToken;
+        }
+        return tokens;
+    }
+
+    /** Gets a token for this service itself, with no user involved. */
+    func clientCredentials(list<string> scopes = [], dict<string, any> params = {}): TokenSet {
+        if (this.authMethod == "none") {
+            throw errors.AuthError("unsupported", "client credentials need a confidential client");
+        }
+        dict<string, any> fields = {
+            "grant_type": "client_credentials",
+            "scope": scopes.isEmpty() ? null : scopes.join(" "),
+        };
+        for (name, value in params) {
+            if (fields.contains(name) || name.startsWith("client_")) {
+                throw ValueError("clientCredentials: params may not set ${name}");
+            }
+            fields[name] = value;
+        }
+        return this._tokens(fields, scopes);
+    }
+
+    /** Starts a sign-in for a device with no browser (RFC 8628). */
+    func beginDevice(list<string> scopes = []): DeviceAuthorization {
+        list<string> wanted = scopes.isEmpty() ? this.scopes : scopes;
+        let raw = this._post("deviceAuthorization", {
+            /* Sent even with basic authentication: some providers require it. */
+            "client_id": this.clientId,
+            "scope": wanted.isEmpty() ? null : wanted.join(" "),
+        });
+        return DeviceAuthorization(raw, this.now(), wanted);
+    }
+
+    /**
+     * Asks once whether the user has approved. Returns null while waiting.
+     * Wait `intervalSeconds` between calls; it grows if the provider asks.
+     */
+    func pollDevice(DeviceAuthorization device): ?TokenSet {
+        if (this.now() >= device.expiresAt) {
+            throw errors.AuthError("flow_expired", "the device code has expired");
+        }
+        try {
+            return this._tokens(
+                {
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "device_code": device.deviceCode,
+                    "client_id": this.clientId,
+                },
+                device.scopes
+            );
+        } catch (errors.ProviderError e) {
+            if (e.providerCode == "slow_down") {
+                device.intervalSeconds += 5;
+                return null;
+            }
+            if (e.providerCode == "authorization_pending") {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /** Polls until the user approves, refuses or the code expires. Blocks the caller. */
+    func waitForDevice(DeviceAuthorization device): TokenSet {
+        while (true) {
+            datetime.sleep(device.intervalSeconds * 1000);
+            ?TokenSet tokens = this.pollDevice(device);
+            if (tokens != null) {
+                return tokens;
+            }
+        }
+    }
+
+    /** Revokes a token (RFC 7009). `hint` is "access_token" or "refresh_token". */
+    func revoke(string token, ?string hint = null): void {
+        this._post("revocation", {"token": token, "token_type_hint": hint});
+    }
+
+    /** Asks the provider about a token (RFC 7662). Returns null when it is not active. */
+    func introspect(string token, ?string hint = null): ?dict<string, any> {
+        let data = this._post("introspection", {"token": token, "token_type_hint": hint});
+        return (data["active"] ?? null) == true ? data : null;
+    }
+}

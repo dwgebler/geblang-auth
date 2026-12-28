@@ -1,0 +1,101 @@
+module gebauth.webauthn.metadata;
+import datetime;
+import gebauth.errors as errors;
+import gebauth.jwt as jwt;
+import gebauth.support as support;
+import gebauth.webauthn.attestation as attestation;
+import bytes;
+
+/* Statuses that mean an authenticator model can no longer be trusted. */
+const list<string> COMPROMISED = [
+    "REVOKED",
+    "USER_VERIFICATION_BYPASS",
+    "ATTESTATION_KEY_COMPROMISE",
+    "USER_KEY_REMOTE_COMPROMISE",
+    "USER_KEY_PHYSICAL_COMPROMISE",
+];
+
+/**
+ * The FIDO Metadata Service list of authenticator models (MDS3). Download
+ * the BLOB from https://mds3.fidoalliance.org/ yourself, store it, and
+ * replace it before `nextUpdate`. `roots` holds the PEM root certificate
+ * that signs the BLOB, obtained separately from it.
+ */
+export class Metadata {
+    /** Refuse a new BLOB whose number is lower than the one already held. */
+    int number;
+    /** The publication date of the next BLOB, as YYYY-MM-DD. */
+    string nextUpdate;
+    dict<string, any> _entries;
+
+    func Metadata(string blob, list<string> roots, int now = datetime.nowUnix() as int) {
+        let head = jwt.header(blob.trim());
+        let raw = head["x5c"] ?? null;
+        if (!(raw instanceof list) || (raw as list<any>).isEmpty()) {
+            throw errors.AuthError("invalid_metadata", "the metadata has no signing certificate");
+        }
+        list<string> chain = [];
+        for (item in raw as list<any>) {
+            try {
+                chain.push(attestation.toPem(bytes.fromBase64(item as string)));
+            } catch (Error e) {
+                throw errors.AuthError("invalid_metadata", "the metadata's signing certificate could not be read");
+            }
+        }
+        if (!attestation.isTrusted(chain, roots, now)) {
+            throw errors.AuthError("invalid_metadata", "the metadata is not signed by a trusted authority");
+        }
+        string alg = head["alg"] as string;
+        if (!jwt.PUBLIC_KEY_ALGS.contains(alg)) {
+            throw errors.AuthError("invalid_metadata", "the metadata's signature algorithm is not accepted");
+        }
+        let body = jwt.verifyWith(blob.trim(), chain[0], alg, {"now": now});
+        ?int number = support.wholeNumber(body["no"] ?? null);
+        let entries = body["entries"] ?? null;
+        if (number == null || !(entries instanceof list)) {
+            throw errors.AuthError("invalid_metadata", "the metadata is incomplete");
+        }
+        this.number = number;
+        this.nextUpdate = "${body["nextUpdate"] ?? ""}";
+        this._entries = {};
+        for (entry in entries as list<any>) {
+            let id = (entry as dict<string, any>)["aaguid"] ?? null;
+            if (id instanceof string) {
+                this._entries[(id as string).lower()] = entry;
+            }
+        }
+    }
+
+    /** The full entry for a model, or null when it is not listed. */
+    func entry(string aaguid): ?dict<string, any> {
+        return (this._entries[aaguid.lower()] ?? null) as ?dict<string, any>;
+    }
+
+    /** Whether any report says this model has been compromised or revoked. */
+    func isCompromised(string aaguid): bool {
+        let entry = this.entry(aaguid);
+        if (entry == null) {
+            return false;
+        }
+        for (report in (entry["statusReports"] ?? []) as list<any>) {
+            if (COMPROMISED.contains((report as dict<string, any>)["status"])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The root certificates for a model: none when it is unlisted or compromised. */
+    func roots(string aaguid): list<string> {
+        let entry = this.entry(aaguid);
+        if (entry == null || this.isCompromised(aaguid)) {
+            return [];
+        }
+        let statement = (entry["metadataStatement"] ?? {}) as dict<string, any>;
+        list<string> out = [];
+        for (item in (statement["attestationRootCertificates"] ?? []) as list<any>) {
+            out.push(attestation.toPem(bytes.fromBase64((item as string).replaceRegex("\\s", ""))));
+        }
+        return out;
+    }
+}
