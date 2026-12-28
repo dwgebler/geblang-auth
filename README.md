@@ -12,7 +12,17 @@ Authentication building blocks for Geblang, with no framework dependency.
 | `gebauth.otp` | Authenticator app codes (TOTP and HOTP) |
 | `gebauth.recovery` | Single-use recovery codes |
 
-**Status:** in development, not yet released. Needs Geblang 1.55.1 or later.
+**Status:** in development, with no release yet, so anything may still change. Every OAuth2 and OpenID Connect flow is tested
+against a real Keycloak, and passkeys against the W3C's test vectors and in Chromium with a virtual authenticator. Google,
+Microsoft, Apple, GitLab and GitHub, and physical security keys, have not been tried for real yet.
+
+## Install
+
+Needs Geblang 1.55.1 or later.
+
+```sh
+geblang install https://github.com/dwgebler/geblang-auth
+```
 
 The package never stores anything. Methods that start something return a `flow`; keep it in the
 user's server-side session, and **delete it before calling `finish`** so that it works only once.
@@ -20,6 +30,7 @@ user's server-side session, and **delete it before calling `finish`** so that it
 ## Sign in with a provider
 
 ```gb
+import gebauth.oauth2 as oauth2;
 import gebauth.providers as providers;
 
 # Once, at startup: this fetches the provider's configuration.
