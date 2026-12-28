@@ -12,7 +12,7 @@ Authentication building blocks for Geblang, with no framework dependency.
 | `gebauth.otp` | Authenticator app codes (TOTP and HOTP) |
 | `gebauth.recovery` | Single-use recovery codes |
 
-**Status:** in development, not yet released. Needs Geblang 1.55 or later.
+**Status:** in development, not yet released. Needs Geblang 1.55.1 or later.
 
 The package never stores anything. Methods that start something return a `flow`; keep it in the
 user's server-side session, and **delete it before calling `finish`** so that it works only once.
@@ -112,11 +112,6 @@ Save it with a condition, such as `UPDATE ... WHERE last_step < ?`, and accept t
 
 Every refusal throws `gebauth.errors.AuthError` with a stable `code`, such as `state_mismatch` or
 `token_expired`. Wrong settings throw `ValueError`. Messages never contain secrets.
-
-## Known limits
-
-- ID and access tokens signed with PS256, PS384 or PS512 are not accepted yet.
-- TPM attestation (Windows Hello) is checked but never marked as trusted yet. Sign-in is not affected.
 
 ## Development
 

@@ -155,7 +155,7 @@ export class KeySet {
                 try {
                     return jwt.verifyWith(token, key, alg, checks);
                 } catch (errors.AuthError e) {
-                    if (e.code != "bad_signature") {
+                    if (!["bad_signature", "unknown_key"].contains(e.code)) {
                         throw e;
                     }
                     last = e;

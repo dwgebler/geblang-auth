@@ -506,7 +506,12 @@ export class RelyingParty {
                 key
             );
             let roots = this.attestationRoots instanceof callable ? (this.attestationRoots as callable)(aaguid) : this.attestationRoots;
-            trusted = attestation.isTrusted(evidence.chain, roots as list<string>, this._now());
+            trusted = attestation.isTrusted(
+                evidence.chain,
+                roots as list<string>,
+                this._now(),
+                evidence.checked
+            );
             if (this.requireTrustedAttestation && !trusted) {
                 throw errors.AuthError("untrusted_authenticator", "this kind of authenticator is not accepted");
             }

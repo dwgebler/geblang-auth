@@ -238,11 +238,11 @@ export class Client {
         let accessToken = expected["accessToken"] ?? null;
         let hash = claims["at_hash"] ?? null;
         if (accessToken != null && hash != null) {
-            ?string wanted = accessTokenHash(
+            string wanted = accessTokenHash(
                 jwt.header(idToken)["alg"] as string,
                 accessToken as string
             );
-            if (wanted != null && (!(hash instanceof string) || !support.same(hash as string, wanted))) {
+            if (!(hash instanceof string) || !support.same(hash as string, wanted)) {
                 throw errors.AuthError("access_token_mismatch", "the access token does not match the ID token");
             }
         }
@@ -303,15 +303,14 @@ export class Client {
 }
 
 /* OIDC Core 3.1.3.6: the left half of the hash used by the ID token's algorithm. */
-func accessTokenHash(string alg, string accessToken): ?string {
+func accessTokenHash(string alg, string accessToken): string {
     if (alg.endsWith("256")) {
         return bytes.toBase64Url(support.sha256(accessToken).slice(0, 16));
     }
-    if (alg.endsWith("512") || alg == "EdDSA") {
-        return bytes.toBase64Url(bytes.fromHex(crypt.sha512(accessToken)).slice(0, 32));
+    if (alg.endsWith("384")) {
+        return bytes.toBase64Url(bytes.fromHex(crypt.sha384(accessToken)).slice(0, 24));
     }
-    /* crypt has no SHA-384. The check is optional in the code flow, where tokens arrive over TLS. */
-    return null;
+    return bytes.toBase64Url(bytes.fromHex(crypt.sha512(accessToken)).slice(0, 32));
 }
 
 /** GETs a JSON object with a bearer token. */

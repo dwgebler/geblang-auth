@@ -14,11 +14,22 @@ import gebauth.webauthn.cose as cose;
  * certificate chain must also lead to a root the application trusts.
  */
 
-/** The outcome. `kind` is "none", "self" or "certificate"; `chain` is PEM, leaf first. */
+/* A TPM certificate has no subject: its alternative name says which TPM it is for, and is critical. */
+const string ALTERNATIVE_NAME = "2.5.29.17";
+
+/** The TPM's manufacturer, model and version (TCG EK Credential Profile). */
+const list<string> TPM_NAMES = ["2.23.133.2.1", "2.23.133.2.2", "2.23.133.2.3"];
+
+/**
+ * The outcome. `kind` is "none", "self" or "certificate"; `chain` is PEM,
+ * leaf first. `checked` lists critical extensions of the leaf that were
+ * checked here, because `crypt.verifyCertChain` does not know them.
+ */
 export class Attestation {
     string format;
     string kind;
     list<string> chain;
+    list<string> checked = [];
 
     func Attestation(string format, string kind, list<string> chain = []) {
         this.format = format;
@@ -27,7 +38,7 @@ export class Attestation {
     }
 }
 
-/* Real certificates are under 4 KB. The limit also bounds nesting, which crypt.asn1Decode does not. */
+/* Real certificates are under 4 KB. */
 const int MAX_CERTIFICATE_BYTES = 16384;
 
 func bad(string why): errors.AuthError {
@@ -298,6 +309,9 @@ func tpmHash(int algorithm, bytes data): bytes {
     if (algorithm == 0x000B) {
         return support.sha256(data);
     }
+    if (algorithm == 0x000C) {
+        return bytes.fromHex(crypt.sha384(data));
+    }
     if (algorithm == 0x000D) {
         return bytes.fromHex(crypt.sha512(data));
     }
@@ -397,7 +411,7 @@ func verifyTpm(dict<any, any> statement, authdata.AuthenticatorData data, bytes 
     reader.take(8);
     bytes name = sized(reader);
     string signing = cose.ALGORITHMS[alg as int];
-    int hash = signing.endsWith("256") ? 0x000B : (signing.endsWith("512") ? 0x000D : 0);
+    int hash = signing.endsWith("256") ? 0x000B : (signing.endsWith("384") ? 0x000C : (signing.endsWith("512") ? 0x000D : 0));
     if (extra != tpmHash(hash, signed)) {
         throw bad("it was made for a different request");
     }
@@ -408,18 +422,45 @@ func verifyTpm(dict<any, any> statement, authdata.AuthenticatorData data, bytes 
     }
 
     /* WebAuthn 8.3.1. */
-    let names = leaf.extension("2.5.29.17");
+    let names = leaf.extension(ALTERNATIVE_NAME);
     let usage = leaf.extension("2.5.29.37");
     any usages = usage == null ? null : decodeDer(usage["value"] as bytes);
     if (leaf.version != 3 || leaf.info["isCA"] == true || !leaf.subject.isEmpty() || names == null || !(usages instanceof list) || !(usages as list<any>).contains("2.23.133.8.3")) {
         throw bad("its certificate is not a TPM attestation certificate");
     }
+    requireTpmName(decodeDer(names["value"] as bytes));
     leaf.requireAaguid(data.aaguid as bytes);
-    return certified("tpm", chain);
+    let out = certified("tpm", chain);
+    out.checked = [ALTERNATIVE_NAME];
+    return out;
 }
 
-/** Whether a chain leads to one of the trusted roots. A root may also be the leaf itself. */
-export func isTrusted(list<string> chain, list<string> roots, int now): bool {
+/* The name must be one directory name that identifies the TPM. Who may vouch for it is decided by the trusted roots. */
+func requireTpmName(any names): void {
+    if (!(names instanceof list) || (names as list<any>).length() != 1 || !((names as list<any>)[0] instanceof dict)) {
+        throw bad("its certificate does not name a TPM");
+    }
+    let general = (names as list<any>)[0] as dict<string, any>;
+    dict<string, string> found = {};
+    if (general["tag"] == 4 && general["value"] instanceof list) {
+        for (group in (general["value"] as list<any>)[0] as list<any>) {
+            for (pair in group as list<any>) {
+                let value = (pair as list<any>)[1];
+                if (value instanceof string && !(value as string).isEmpty()) {
+                    found[(pair as list<any>)[0] as string] = value as string;
+                }
+            }
+        }
+    }
+    for (oid in TPM_NAMES) {
+        if (!found.contains(oid)) {
+            throw bad("its certificate does not name a TPM");
+        }
+    }
+}
+
+/** Whether a chain leads to one of the trusted roots. A root may also be the leaf itself. `checked` lists critical extensions of the leaf the caller has checked. */
+export func isTrusted(list<string> chain, list<string> roots, int now, list<string> checked = []): bool {
     if (chain.isEmpty() || roots.isEmpty()) {
         return false;
     }
@@ -434,6 +475,7 @@ export func isTrusted(list<string> chain, list<string> roots, int now): bool {
             "intermediates": chain.slice(1, chain.length()),
             "roots": roots,
             "time": datetime.formatRFC3339(now),
+            "allowCritical": checked,
         });
         return true;
     } catch (Error e) {
