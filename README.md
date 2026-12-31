@@ -80,3 +80,7 @@ misbehaves.
 
 `make` checks the code and runs the tests. `make interop` starts Keycloak in Docker and runs every flow against it. The
 [changelog](CHANGELOG.md) lists what changed.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The tests use data from W3C, see [THIRD-PARTY.md](THIRD-PARTY.md).
